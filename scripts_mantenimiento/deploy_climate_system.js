@@ -60,7 +60,7 @@ async function run() {
     const nextAppRoot = path.join(__dirname, '..', 'next-app');
     const targetRoot = '/opt/crm-cannabis-next/next-app';
 
-    await ssh.execCommand(`mkdir -p ${targetRoot}/src/app/api/iot/climate-automation ${targetRoot}/src/app/iot/devices`);
+    await ssh.execCommand(`mkdir -p ${targetRoot}/src/app/api/iot/climate-automation ${targetRoot}/src/app/iot/devices ${targetRoot}/src/components/dashboard`);
 
     await ssh.putFile(
       path.join(nextAppRoot, 'src/app/api/iot/climate-automation/route.ts'),
@@ -73,6 +73,10 @@ async function run() {
     await ssh.putFile(
       path.join(nextAppRoot, 'src/app/iot/devices/ClimateAutomationPanel.tsx'),
       `${targetRoot}/src/app/iot/devices/ClimateAutomationPanel.tsx`
+    );
+    await ssh.putFile(
+      path.join(nextAppRoot, 'src/components/dashboard/DashboardControls.tsx'),
+      `${targetRoot}/src/components/dashboard/DashboardControls.tsx`
     );
 
     console.log("5. Compilando Next.js en VPS Contabo...");

@@ -464,9 +464,9 @@ function evaluateSingleCondition(param, cond, source, manualVal, hysteresis, act
   };
 }
 
-async function evaluateClimateAutomation(tC, rh, vpdLeaf) {
+async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
   const now = Date.now();
-  if (now - lastAutomationEval < 10000) return; // Debounce mínimo 10s
+  if (!options.forceEval && now - lastAutomationEval < 10000) return; // Debounce mínimo 10s
   lastAutomationEval = now;
 
   try {
@@ -718,6 +718,9 @@ client.on('connect', () => {
   client.subscribe(['cultivo/camera/heartbeat', 'cultivo/camera/events', 'cultivo/camera/commands'], (err) => {
     if (!err) console.log("Suscrito a topics Cámara Cenital (heartbeat, events, commands).");
   });
+  client.subscribe(['+/status/temperature:0', '+/status/humidity:0', 'cultivo/climate/manual_telemetry'], (err) => {
+    if (!err) console.log("Suscrito a status incremental Shelly H&T y telemetría manual.");
+  });
   
   client.publish('shellyplus1-8813bf9f8878/rpc', JSON.stringify({id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo'}));
   client.publish('shellyplus1-8813bf9fc354/rpc', JSON.stringify({id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo'}));
@@ -732,11 +735,109 @@ client.on('error', (err) => console.error("MQTT Error:", err));
 client.on('offline', () => console.log("MQTT Offline"));
 
 let lastBroadlinkHealTime = 0;
+const shellyHtCache = {};
+
+async function persistAndEvaluateTelemetry(deviceId, tC, rh, sourceLabel = 'shelly_mqtt') {
+  const leafTemp = tC - 1.5;
+  const svpLeaf = 0.61078 * Math.exp((17.27 * leafTemp) / (leafTemp + 237.3));
+  const svpAir = 0.61078 * Math.exp((17.27 * tC) / (tC + 237.3));
+  const avpAir = svpAir * (rh / 100);
+  const vpdLeaf_kpa = Number((svpLeaf - avpAir).toFixed(2));
+  const vpdAmbient_kpa = Number((svpAir - avpAir).toFixed(2));
+
+  lastKnownTC = tC;
+  lastKnownRH = rh;
+  lastKnownVPD = vpdLeaf_kpa;
+
+  console.log(`[${new Date().toISOString()}] Telemetría detectada (${sourceLabel}): ${deviceId} -> T:${tC}°C H:${rh}% [VPD:${vpdLeaf_kpa}]`);
+
+  if (sourceLabel !== 'manual') {
+    const { data: sensors } = await getSupabase('core_sensors');
+    if (sensors) {
+      const matchedSensor = sensors.find(s => s.name && s.name.includes(deviceId));
+      if (matchedSensor) {
+        const { error } = await insertSupabase('daily_telemetry', {
+          sensor_id: matchedSensor.id,
+          room_id: matchedSensor.room_id,
+          temperature_c: tC,
+          humidity_percent: rh,
+          vpd_kpa: vpdLeaf_kpa,
+          vpd_ambient_kpa: vpdAmbient_kpa,
+          vpd_leaf_kpa: vpdLeaf_kpa
+        });
+        if (error) console.error("Error guardando telemetría:", error.message);
+        else console.log(`[OK] Telemetría guardada para sensor ${matchedSensor.name} [VPD: ${vpdLeaf_kpa}]`);
+      } else {
+        console.log(`[Warn] No hay sensor en BD mapeado a (${deviceId}). Usando ID como nombre.`);
+      }
+    }
+  }
+
+  await evaluateClimateAutomation(tC, rh, vpdLeaf_kpa, { forceEval: sourceLabel === 'manual' });
+}
+
+function queueShellyHtReading(deviceId, partialTC, partialRH) {
+  const entry = shellyHtCache[deviceId] || {
+    tC: lastKnownTC,
+    rh: lastKnownRH,
+    timer: null,
+    lastSavedAt: 0
+  };
+  if (typeof partialTC === 'number') entry.tC = partialTC;
+  if (typeof partialRH === 'number') entry.rh = partialRH;
+  shellyHtCache[deviceId] = entry;
+
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(async () => {
+    entry.timer = null;
+    if (typeof entry.tC === 'number' && typeof entry.rh === 'number') {
+      const now = Date.now();
+      if (now - (entry.lastSavedAt || 0) >= 15000) {
+        entry.lastSavedAt = now;
+        await persistAndEvaluateTelemetry(deviceId, entry.tC, entry.rh, 'shelly_mqtt');
+      }
+    }
+  }, 2000);
+}
 
 client.on('message', async (topic, message) => {
   try {
     const msgStr = message.toString();
     const payload = JSON.parse(msgStr);
+
+    if (topic === 'cultivo/climate/manual_telemetry') {
+        const tC = Number(payload.temperature_c);
+        const rh = Number(payload.humidity_percent);
+        if (Number.isFinite(tC) && Number.isFinite(rh)) {
+            const leafTemp = tC - 1.5;
+            const svpLeaf = 0.61078 * Math.exp((17.27 * leafTemp) / (leafTemp + 237.3));
+            const svpAir = 0.61078 * Math.exp((17.27 * tC) / (tC + 237.3));
+            const avpAir = svpAir * (rh / 100);
+            const vpdLeaf_kpa = Number((svpLeaf - avpAir).toFixed(2));
+            lastKnownTC = tC;
+            lastKnownRH = rh;
+            lastKnownVPD = vpdLeaf_kpa;
+            console.log(`[CLIMA MANUAL] 🎛️ Telemetría manual inyectada -> T:${tC}°C H:${rh}% VPD:${vpdLeaf_kpa} -> Evaluando reglas...`);
+            await evaluateClimateAutomation(tC, rh, vpdLeaf_kpa, { forceEval: true });
+        }
+        return;
+    }
+
+    if (topic.endsWith('/status/temperature:0')) {
+        const deviceId = topic.split('/')[0];
+        if (deviceId.startsWith('shelly') && typeof payload.tC === 'number') {
+            queueShellyHtReading(deviceId, payload.tC, undefined);
+        }
+        return;
+    }
+
+    if (topic.endsWith('/status/humidity:0')) {
+        const deviceId = topic.split('/')[0];
+        if (deviceId.startsWith('shelly') && typeof payload.rh === 'number') {
+            queueShellyHtReading(deviceId, undefined, payload.rh);
+        }
+        return;
+    }
 
     if (topic === 'cultivo/camera/heartbeat') {
         cameraRuntimeStatus.last_heartbeat_at = new Date().toISOString();
@@ -1055,42 +1156,8 @@ client.on('message', async (topic, message) => {
             const tC = payload.params['temperature:0']?.tC;
             const rh = payload.params['humidity:0']?.rh;
             
-            if (typeof tC === 'number' && typeof rh === 'number') {
-                console.log(`[${new Date().toISOString()}] Telemetría detectada: ${deviceId} -> T:${tC}°C H:${rh}%`);
-                
-                const leafTemp = tC - 1.5;
-                const svpLeaf = 0.61078 * Math.exp((17.27 * leafTemp) / (leafTemp + 237.3));
-                const svpAir = 0.61078 * Math.exp((17.27 * tC) / (tC + 237.3));
-                const avpAir = svpAir * (rh / 100);
-                const vpdLeaf_kpa = Number((svpLeaf - avpAir).toFixed(2));
-                const vpdAmbient_kpa = Number((svpAir - avpAir).toFixed(2));
-
-                lastKnownTC = tC;
-                lastKnownRH = rh;
-                lastKnownVPD = vpdLeaf_kpa;
-
-                const { data: sensors } = await getSupabase('core_sensors');
-                if (sensors) {
-                    const matchedSensor = sensors.find(s => s.name && s.name.includes(deviceId));
-                    if (matchedSensor) {
-                        const { error } = await insertSupabase('daily_telemetry', {
-                            sensor_id: matchedSensor.id,
-                            room_id: matchedSensor.room_id,
-                            temperature_c: tC,
-                            humidity_percent: rh,
-                            vpd_kpa: vpdLeaf_kpa,
-                            vpd_ambient_kpa: vpdAmbient_kpa,
-                            vpd_leaf_kpa: vpdLeaf_kpa
-                        });
-                        if (error) console.error("Error guardando telemetría:", error.message);
-                        else console.log(`[OK] Telemetría guardada para sensor ${matchedSensor.name} [VPD: ${vpdLeaf_kpa}]`);
-                    } else {
-                        console.log(`[Warn] No hay sensor en BD mapeado a (${deviceId}). Usando ID como nombre.`);
-                    }
-                }
-
-                // Evaluar reglas de automatización climática Broadlink (Temp, Humedad, VPD)
-                await evaluateClimateAutomation(tC, rh, vpdLeaf_kpa);
+            if (typeof tC === 'number' || typeof rh === 'number') {
+                queueShellyHtReading(deviceId, tC, rh);
             }
         }
     }

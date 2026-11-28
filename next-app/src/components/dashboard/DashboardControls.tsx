@@ -71,9 +71,28 @@ export function DashboardControls() {
             console.error("Supabase Error:", error);
             alert("Hubo un error inyectando la telemetría a la base de datos: " + error.message);
         } else {
+            try {
+                await fetch('/api/iot/mqtt_publish', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        topic: 'cultivo/climate/manual_telemetry',
+                        message: JSON.stringify({
+                            temperature_c: t,
+                            humidity_percent: h,
+                            vpd_leaf_kpa: vpdLeaf,
+                            sensor_name: activeSensor.name,
+                            room_id: selectedRoom.id,
+                            timestamp: new Date().toISOString()
+                        })
+                    })
+                });
+            } catch (mqttErr) {
+                console.warn("No se pudo notificar al motor MQTT:", mqttErr);
+            }
             setTemperature("");
             setHumidity("");
-            alert(`Calibración inyectada a la red vía Sensor ${activeSensor.name}`);
+            alert(`Calibración inyectada vía Sensor ${activeSensor.name} y enviada al motor de automatización climática.`);
         }
     } catch (error) {
         console.error("Error al inyectar telemetría:", error);
