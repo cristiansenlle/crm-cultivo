@@ -774,7 +774,7 @@ export default function ClimateAutomationPanel() {
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider flex items-center gap-2">
               <Cpu className="w-4 h-4 text-emerald-400" />
-              Estado Activo de Equipos IR (Broadlink)
+              Estado Activo de Equipos (Wi-Fi Tuya &amp; IR Broadlink)
             </span>
             <span className="text-[11px] text-neutral-500">
               Última secuencia o comando aplicado por equipo
@@ -1274,9 +1274,14 @@ export default function ClimateAutomationPanel() {
                             : '🌙 Solo Noche'}
                         </span>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-neutral-500">Acción Broadlink:</span>
-                        <span className="text-emerald-400 font-semibold truncate ml-2">
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="text-neutral-500">Acción a Disparar:</span>
+                        <span className="text-emerald-400 font-semibold truncate ml-2 flex items-center gap-1.5">
+                          {rule.broadlink_commands?.hex_code?.startsWith('TUYA:') && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-700/50 font-bold">
+                              Wi-Fi
+                            </span>
+                          )}
                           {rule.broadlink_commands?.name || 'Comando no asignado'}
                         </span>
                       </div>
@@ -1830,17 +1835,20 @@ export default function ClimateAutomationPanel() {
 
               <div>
                 <label className="text-xs text-neutral-400 block mb-1">
-                  Comando o Secuencia Broadlink a Disparar
+                  Escena Wi-Fi (Tuya) o Comando / Secuencia Broadlink a Disparar
                 </label>
                 <select
                   value={ruleForm.command_id}
                   onChange={e => setRuleForm({ ...ruleForm, command_id: e.target.value })}
                   className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-white text-sm font-medium text-emerald-400"
                 >
-                  <option value="">Selecciona un comando / secuencia...</option>
+                  <option value="">Selecciona una escena Wi-Fi, comando o secuencia...</option>
                   {(() => {
+                    const tuyaCmds = commands.filter(c => c.hex_code?.startsWith('TUYA:'));
                     const macros = commands.filter(c => c.hex_code?.startsWith('MACRO:'));
-                    const singles = commands.filter(c => !c.hex_code?.startsWith('MACRO:'));
+                    const singles = commands.filter(
+                      c => !c.hex_code?.startsWith('MACRO:') && !c.hex_code?.startsWith('TUYA:')
+                    );
                     const groups: Record<string, Array<{ cmd: any; order: number }>> = {};
                     singles.forEach((cmd, idx) => {
                       const meta = parseCommandMeta(cmd, idx);
@@ -1853,8 +1861,17 @@ export default function ClimateAutomationPanel() {
 
                     return (
                       <>
+                        {tuyaCmds.length > 0 && (
+                          <optgroup label="📶 Aire Portátil Wi-Fi (SmartLife / Tuya)">
+                            {tuyaCmds.map(cmd => (
+                              <option key={cmd.id} value={cmd.id}>
+                                📶 {cmd.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                         {macros.length > 0 && (
-                          <optgroup label="🔄 Secuencias Guardadas (Macros)">
+                          <optgroup label="🔄 Secuencias Guardadas (Macros IR)">
                             {macros.map(cmd => {
                               const mMeta = parseCommandMeta(cmd);
                               return (
@@ -1866,7 +1883,7 @@ export default function ClimateAutomationPanel() {
                           </optgroup>
                         )}
                         {Object.entries(groups).map(([eq, list]) => (
-                          <optgroup key={eq} label={`📦 Equipo: ${eq}`}>
+                          <optgroup key={eq} label={`📦 Equipo IR: ${eq}`}>
                             {list.map((item, idx) => (
                               <option key={item.cmd.id} value={item.cmd.id}>
                                 #{idx + 1} ⚡ [{eq}] {item.cmd.name}

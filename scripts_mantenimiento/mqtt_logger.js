@@ -1,15 +1,26 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const mqtt = require('mqtt');
 
 let SUPABASE_URL = "";
 let SUPABASE_ANON_KEY = "";
+let TUYA_API_ENDPOINT = "https://openapi.tuyaeu.com";
+let TUYA_ACCESS_ID = "";
+let TUYA_ACCESS_SECRET = "";
+let TUYA_AC_DEVICE_ID = "";
 try {
   let envFile = fs.readFileSync('/opt/crm-cannabis-next/.env.local', 'utf8');
   envFile = envFile.replace(/^\uFEFF/, '');
   envFile.split('\n').forEach(line => {
-    if (line.includes('NEXT_PUBLIC_SUPABASE_URL=')) SUPABASE_URL = line.split('NEXT_PUBLIC_SUPABASE_URL=')[1].trim();
-    if (line.includes('NEXT_PUBLIC_SUPABASE_ANON_KEY=')) SUPABASE_ANON_KEY = line.split('NEXT_PUBLIC_SUPABASE_ANON_KEY=')[1].trim();
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+    if (trimmed.startsWith('NEXT_PUBLIC_SUPABASE_URL=')) SUPABASE_URL = trimmed.split('NEXT_PUBLIC_SUPABASE_URL=')[1].trim();
+    if (trimmed.startsWith('NEXT_PUBLIC_SUPABASE_ANON_KEY=')) SUPABASE_ANON_KEY = trimmed.split('NEXT_PUBLIC_SUPABASE_ANON_KEY=')[1].trim();
+    if (trimmed.startsWith('TUYA_API_ENDPOINT=')) TUYA_API_ENDPOINT = trimmed.split('TUYA_API_ENDPOINT=')[1].trim().replace(/\/+$/, '');
+    if (trimmed.startsWith('TUYA_ACCESS_ID=')) TUYA_ACCESS_ID = trimmed.split('TUYA_ACCESS_ID=')[1].trim();
+    if (trimmed.startsWith('TUYA_ACCESS_SECRET=')) TUYA_ACCESS_SECRET = trimmed.split('TUYA_ACCESS_SECRET=')[1].trim();
+    if (trimmed.startsWith('TUYA_AC_DEVICE_ID=')) TUYA_AC_DEVICE_ID = trimmed.split('TUYA_AC_DEVICE_ID=')[1].trim();
   });
 } catch(e) {
   console.error("Error reading env file:", e);
@@ -354,6 +365,169 @@ function updateBroadlinkEquipmentState(equipment, statePatch, executingSeq = und
 
 const equipmentLastAutoSwitch = {};
 
+// ==========================================
+// CLIENTE TUYA CLOUD v2.0 (AIRE PORTÁTIL WI-FI)
+// ==========================================
+let tuyaTokenCache = { accessToken: null, expiresAt: 0 };
+
+function isTuyaConfigured() {
+  return Boolean(TUYA_ACCESS_ID && TUYA_ACCESS_SECRET && TUYA_AC_DEVICE_ID);
+}
+
+function buildTuyaSignHeaders(method, urlPath, bodyStr, accessToken) {
+  const t = Date.now().toString();
+  const bodyHash = crypto.createHash('sha256').update(bodyStr || '', 'utf8').digest('hex');
+  const stringToSign = [method.toUpperCase(), bodyHash, '', urlPath].join('\n');
+  const signPayload = accessToken
+    ? `${TUYA_ACCESS_ID}${accessToken}${t}${stringToSign}`
+    : `${TUYA_ACCESS_ID}${t}${stringToSign}`;
+  const sign = crypto
+    .createHmac('sha256', TUYA_ACCESS_SECRET)
+    .update(signPayload, 'utf8')
+    .digest('hex')
+    .toUpperCase();
+
+  const headers = {
+    client_id: TUYA_ACCESS_ID,
+    sign,
+    t,
+    sign_method: 'HMAC-SHA256',
+  };
+  if (accessToken) headers.access_token = accessToken;
+  if (bodyStr) headers['Content-Type'] = 'application/json';
+  return headers;
+}
+
+async function getTuyaAccessToken(forceRefresh = false) {
+  if (!TUYA_ACCESS_ID || !TUYA_ACCESS_SECRET) {
+    throw new Error('Faltan credenciales TUYA_ACCESS_ID / TUYA_ACCESS_SECRET');
+  }
+  const now = Date.now();
+  if (!forceRefresh && tuyaTokenCache.accessToken && now < tuyaTokenCache.expiresAt) {
+    return tuyaTokenCache.accessToken;
+  }
+  const urlPath = '/v1.0/token?grant_type=1';
+  const headers = buildTuyaSignHeaders('GET', urlPath, '');
+  const res = await fetch(`${TUYA_API_ENDPOINT}${urlPath}`, { method: 'GET', headers });
+  const data = await res.json();
+  if (!data?.success || !data?.result?.access_token) {
+    throw new Error(`Tuya auth error (${data?.code || res.status}): ${data?.msg || 'Token fallido'}`);
+  }
+  const ttlSec = Number(data.result.expire_time || 7200);
+  tuyaTokenCache = {
+    accessToken: data.result.access_token,
+    expiresAt: now + Math.max(60, ttlSec - 300) * 1000,
+  };
+  return tuyaTokenCache.accessToken;
+}
+
+async function tuyaRequest(method, urlPath, bodyObj) {
+  const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : '';
+  const execute = async (forceRefresh) => {
+    const token = await getTuyaAccessToken(forceRefresh);
+    const headers = buildTuyaSignHeaders(method, urlPath, bodyStr, token);
+    const res = await fetch(`${TUYA_API_ENDPOINT}${urlPath}`, {
+      method,
+      headers,
+      body: bodyStr || undefined,
+    });
+    return res.json();
+  };
+
+  let data = await execute(false);
+  if (!data?.success && (data?.code === 1010 || data?.code === 1011)) {
+    tuyaTokenCache = { accessToken: null, expiresAt: 0 };
+    data = await execute(true);
+  }
+  if (!data?.success) {
+    throw new Error(`Tuya API error (${data?.code ?? 'unknown'}): ${data?.msg || 'Solicitud fallida'}`);
+  }
+  return data;
+}
+
+async function issueTuyaProperties(propsObj, deviceId) {
+  const targetId = (deviceId || TUYA_AC_DEVICE_ID || '').trim();
+  if (!targetId) throw new Error('TUYA_AC_DEVICE_ID no configurado.');
+  if (!propsObj || typeof propsObj !== 'object' || Object.keys(propsObj).length === 0) {
+    throw new Error('Propiedades Tuya vacías.');
+  }
+  const urlPath = `/v2.0/cloud/thing/${targetId}/shadow/properties/issue`;
+  const keys = Object.keys(propsObj);
+  if (propsObj.Power === true && keys.length > 1) {
+    await tuyaRequest('POST', urlPath, { properties: JSON.stringify({ Power: true }) });
+    await new Promise(r => setTimeout(r, 450));
+    const { Power: _omit, ...rest } = propsObj;
+    return tuyaRequest('POST', urlPath, { properties: JSON.stringify(rest) });
+  }
+  return tuyaRequest('POST', urlPath, { properties: JSON.stringify(propsObj) });
+}
+
+function describeTuyaProps(props) {
+  if (!props.Power) return 'Apagado';
+  const modeNames = { cold: 'Frío', hot: 'Calor', wet: 'Deshumidificar', wind: 'Ventilador' };
+  const fanNames = { low: 'Baja', med: 'Media', high: 'Alta' };
+  const parts = [];
+  if (props.mode && modeNames[props.mode]) parts.push(modeNames[props.mode]);
+  if (typeof props.temp_set === 'number' && props.mode !== 'wet' && props.mode !== 'wind') {
+    parts.push(`${props.temp_set}°C`);
+  }
+  if (props.windspeed && fanNames[props.windspeed]) parts.push(`Vel. ${fanNames[props.windspeed]}`);
+  return parts.join(' • ') || 'Encendido';
+}
+
+let lastTuyaWaterWarnAt = 0;
+async function syncTuyaAcDigitalTwin() {
+  if (!isTuyaConfigured()) return;
+  try {
+    const shadow = await tuyaRequest('GET', `/v2.0/cloud/thing/${TUYA_AC_DEVICE_ID}/shadow/properties`);
+    const propList = shadow?.result?.properties || [];
+    const props = {};
+    for (const p of propList) {
+      props[p.code] = p.value;
+    }
+
+    const faultCode = Number(props.Fault || 0) || 0;
+    if ((faultCode & 4) !== 0 && Date.now() - lastTuyaWaterWarnAt > 15 * 60 * 1000) {
+      lastTuyaWaterWarnAt = Date.now();
+      console.warn('[TUYA AC] ⚠️ ALERTA: Tanque de agua del Aire Portátil lleno (warter_full).');
+    }
+
+    const nextPowerState = props.Power ? 'on' : 'off';
+    const liveLabel = describeTuyaProps(props);
+    const store = readBroadlinkEquipmentStore();
+    const prev = store.equipmentStates['Aire Portátil'];
+    const powerFlipped = prev && prev.powerState !== nextPowerState;
+    const modeNames = { cold: 'Frío', hot: 'Calor', wet: 'Deshumidificar', wind: 'Ventilador' };
+    const expectedModeWord = props.mode ? modeNames[props.mode] : null;
+    const modeMatchesPrev =
+      prev?.activeCommandName &&
+      expectedModeWord &&
+      prev.activeCommandName.toLowerCase().includes(expectedModeWord.toLowerCase());
+
+    const keepPrevMetadata = prev && !powerFlipped && (nextPowerState === 'off' || modeMatchesPrev);
+
+    updateBroadlinkEquipmentState('Aire Portátil', {
+      powerState: nextPowerState,
+      activeCommandId: keepPrevMetadata ? prev.activeCommandId : null,
+      activeCommandName: keepPrevMetadata && prev.activeCommandName ? prev.activeCommandName : liveLabel,
+      isSequence: false,
+      source: keepPrevMetadata ? (prev.source || 'manual_sync') : 'manual_sync',
+      ruleName: keepPrevMetadata ? (prev.ruleName ?? null) : null,
+    });
+  } catch (e) {
+    console.warn('[TUYA AC] Error sincronizando estado:', e.message);
+  }
+}
+
+if (isTuyaConfigured()) {
+  setTimeout(() => {
+    syncTuyaAcDigitalTwin().then(() => {
+      console.log(`[TUYA AC] ❄️ Sincronización Wi-Fi activa para dispositivo ${TUYA_AC_DEVICE_ID}.`);
+    });
+  }, 5000);
+  setInterval(syncTuyaAcDigitalTwin, 60000);
+}
+
 function getProfileBound(profile, mode, param, bound) {
   if (!profile) return null;
   const prefix = mode === 'night' ? 'night' : 'day';
@@ -613,6 +787,40 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
         } catch (e) {
           updateBroadlinkEquipmentState(null, null, null);
           console.error("[CLIMA AUTO] Error ejecutando macro:", e);
+        }
+      } else if (matchedCmd.hex_code.startsWith('TUYA:')) {
+        try {
+          const tuyaProps = JSON.parse(matchedCmd.hex_code.slice(5));
+          let targetDeviceId = TUYA_AC_DEVICE_ID;
+          if (typeof matchedCmd.device_ip === 'string' && matchedCmd.device_ip.trim().startsWith('{')) {
+            try {
+              const metaIp = JSON.parse(matchedCmd.device_ip).ip;
+              if (typeof metaIp === 'string' && metaIp.startsWith('tuya:')) {
+                targetDeviceId = metaIp.slice(5);
+              }
+            } catch (e) {}
+          }
+          await issueTuyaProperties(tuyaProps, targetDeviceId);
+          updateBroadlinkEquipmentState(
+            equipment,
+            {
+              powerState: targetPowerState,
+              powerEffect,
+              activeCommandId: matchedCmd.id,
+              activeCommandName: matchedCmd.name,
+              isSequence: false,
+              steps: undefined,
+              source: 'automation',
+              ruleName: rule.name
+            }
+          );
+          console.log(`[TUYA AC] ✅ Escena Wi-Fi "${matchedCmd.name}" enviada a ${targetDeviceId}.`);
+        } catch (e) {
+          console.error(`[TUYA AC] ❌ Error ejecutando escena "${matchedCmd.name}":`, e.message);
+          // Permitir reintento tras 60s en lugar de bloquear todo el cooldown si Tuya tuvo un fallo transitorio
+          ruleCooldowns[rule.id] = now - cooldownMs + 60000;
+          equipmentLastAutoSwitch[equipment] = now - cooldownMs + 60000;
+          continue;
         }
       } else {
         client.publish('cultivo/broadlink/command', JSON.stringify({ code: matchedCmd.hex_code, name: matchedCmd.name }));

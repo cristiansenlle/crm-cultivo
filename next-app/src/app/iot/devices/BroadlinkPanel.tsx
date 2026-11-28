@@ -206,7 +206,7 @@ export default function BroadlinkPanel() {
         async (payload) => {
           if (payload.eventType === 'INSERT') {
             const newCmd = payload.new as any;
-            if (!newCmd.hex_code?.startsWith('MACRO:')) {
+            if (!newCmd.hex_code?.startsWith('MACRO:') && !newCmd.hex_code?.startsWith('TUYA:')) {
               stopLearnCountdown();
               setLearning(false);
 
@@ -215,7 +215,7 @@ export default function BroadlinkPanel() {
 
               // Calcular el siguiente número de orden dentro de este equipo
               const currentSingleCmds = commandsRef.current.filter(
-                c => !c.hex_code?.startsWith('MACRO:') && c.id !== newCmd.id
+                c => !c.hex_code?.startsWith('MACRO:') && !c.hex_code?.startsWith('TUYA:') && c.id !== newCmd.id
               );
               const sameEquipCmds = currentSingleCmds.filter(
                 c => parseCommandMeta(c).equipment.toLowerCase() === targetEquip.toLowerCase()
@@ -346,7 +346,7 @@ export default function BroadlinkPanel() {
   }, [commands, customEquipments, equipmentStates]);
 
   const singleCommands = useMemo(
-    () => commands.filter(cmd => !cmd.hex_code?.startsWith('MACRO:')),
+    () => commands.filter(cmd => !cmd.hex_code?.startsWith('MACRO:') && !cmd.hex_code?.startsWith('TUYA:')),
     [commands]
   );
 
