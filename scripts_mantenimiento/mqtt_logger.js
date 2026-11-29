@@ -463,7 +463,11 @@ async function issueTuyaProperties(propsObj, deviceId) {
 }
 
 function describeTuyaProps(props) {
-  if (!props.Power) return 'Apagado';
+  if (!props.Power) {
+    const offParts = ['Apagado'];
+    if (typeof props.TimerOn === 'number' && props.TimerOn > 0) offParts.push(`Timer ON ${props.TimerOn}m`);
+    return offParts.join(' • ');
+  }
   const modeNames = { cold: 'Frío', hot: 'Calor', wet: 'Deshumidificar', wind: 'Ventilador' };
   const fanNames = { low: 'Baja', med: 'Media', high: 'Alta' };
   const parts = [];
@@ -472,6 +476,9 @@ function describeTuyaProps(props) {
     parts.push(`${props.temp_set}°C`);
   }
   if (props.windspeed && fanNames[props.windspeed]) parts.push(`Vel. ${fanNames[props.windspeed]}`);
+  if (props.windshakeH === true) parts.push('Oscilación');
+  if (props.Sleeping_mode === true) parts.push('Sleep');
+  if (typeof props.TimerOff === 'number' && props.TimerOff > 0) parts.push(`Apagar en ${props.TimerOff}m`);
   return parts.join(' • ') || 'Encendido';
 }
 

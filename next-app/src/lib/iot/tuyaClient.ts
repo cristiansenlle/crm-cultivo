@@ -238,6 +238,21 @@ export function sanitizeTuyaProperties(input: Record<string, any>): TuyaAcComman
     clean.TimerOff = Math.min(1440, Math.max(0, Math.round(Number(input.TimerOff))));
   }
 
+  // En modo Deshumidificar o Ventilador no aplica termostato de temperatura
+  if (clean.mode === 'wet' || clean.mode === 'wind') {
+    delete clean.temp_set;
+  }
+
+  // Si la orden apaga explícitamente el equipo, descartar propiedades de operación activa
+  if (clean.Power === false) {
+    delete clean.mode;
+    delete clean.temp_set;
+    delete clean.windspeed;
+    delete clean.Sleeping_mode;
+    delete clean.windshakeH;
+    delete clean.TimerOff;
+  }
+
   return clean;
 }
 
@@ -280,7 +295,13 @@ export async function issueTuyaProperties(
 
 export function describeTuyaCommand(props: Record<string, any>): string {
   if (!props || typeof props !== 'object') return 'Comando Wi-Fi';
-  if (props.Power === false) return 'Apagado';
+  if (props.Power === false) {
+    const offParts = ['Apagado'];
+    if (typeof props.TimerOn === 'number' && props.TimerOn > 0) {
+      offParts.push(`Timer ON ${props.TimerOn}m`);
+    }
+    return offParts.join(' • ');
+  }
 
   const modeLabels: Record<string, string> = {
     cold: 'Frío',
@@ -306,8 +327,16 @@ export function describeTuyaCommand(props: Record<string, any>): string {
   if (props.windspeed && fanLabels[props.windspeed]) {
     parts.push(fanLabels[props.windspeed]);
   }
-  if (props.Sleeping_mode === true) parts.push('Sleep');
-  if (props.windshakeH === true) parts.push('Oscilación');
+  if (props.windshakeH === true) parts.push('Oscilación ON');
+  else if (props.windshakeH === false) parts.push('Oscilación OFF');
+  if (props.Sleeping_mode === true) parts.push('Sleep ON');
+  else if (props.Sleeping_mode === false) parts.push('Sleep OFF');
+  if (typeof props.TimerOff === 'number' && props.TimerOff > 0) {
+    parts.push(`Apagar en ${props.TimerOff}m`);
+  }
+  if (typeof props.TimerOn === 'number' && props.TimerOn > 0) {
+    parts.push(`Encender en ${props.TimerOn}m`);
+  }
 
   return parts.join(' • ') || 'Aire Portátil Wi-Fi';
 }

@@ -231,6 +231,9 @@ export async function POST(req: Request) {
     if (action === 'save_preset') {
       const name = String(body.name || '').trim();
       const props = sanitizeTuyaProperties(body.properties || {});
+      if (props.TimerOn === 0) delete props.TimerOn;
+      if (props.TimerOff === 0) delete props.TimerOff;
+
       if (!name) {
         return NextResponse.json({ success: false, error: 'El nombre de la escena es obligatorio.' }, { status: 400 });
       }
@@ -240,12 +243,26 @@ export async function POST(req: Request) {
 
       const existing = await fetchTuyaPresets();
       const deviceId = (process.env.TUYA_AC_DEVICE_ID || 'bfd5f245b9296a38e88pdi').trim();
+      let resolvedOrder = existing.length + 1;
+
+      if (body.id) {
+        const currentRow = existing.find(r => r.id === body.id);
+        if (currentRow?.device_ip && currentRow.device_ip.trim().startsWith('{')) {
+          try {
+            const parsedMeta = JSON.parse(currentRow.device_ip);
+            if (typeof parsedMeta.order === 'number') {
+              resolvedOrder = parsedMeta.order;
+            }
+          } catch (e) {}
+        }
+      }
+
       const row = {
         name,
         hex_code: 'TUYA:' + JSON.stringify(props),
         device_ip: JSON.stringify({
           equipment: EQUIPMENT_NAME,
-          order: existing.length + 1,
+          order: resolvedOrder,
           ip: `tuya:${deviceId}`,
           powerEffect: props.Power === false ? 'off' : 'on',
         }),
