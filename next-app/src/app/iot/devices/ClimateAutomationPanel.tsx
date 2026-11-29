@@ -25,7 +25,12 @@ import {
   Flame,
   Power,
   X,
+  Wind,
+  MoveHorizontal,
+  Target,
+  Wifi,
 } from 'lucide-react';
+import TuyaAcPanel from './TuyaAcPanel';
 import {
   parseCommandMeta,
   EquipmentRuntimeState,
@@ -236,6 +241,197 @@ function describeCondition(
   };
 }
 
+type AutopilotSlotKey = 'cool' | 'heat' | 'dry' | 'off';
+type TriStateToggle = 'keep' | 'on' | 'off';
+type TuyaThermostatMode = 'shelly_master' | 'ac_internal';
+
+interface AutopilotSlotConfig {
+  enabled: boolean;
+  photoperiod: 'both' | 'day' | 'night';
+  thermostatMode: TuyaThermostatMode;
+  temp_set: number;
+  windspeed: 'low' | 'med' | 'high' | 'keep';
+  windshakeH: TriStateToggle;
+  Sleeping_mode: TriStateToggle;
+  timerMinutes: number;
+}
+
+interface AutopilotState {
+  hysteresis: number;
+  cooldown_minutes: number;
+  slots: Record<AutopilotSlotKey, AutopilotSlotConfig>;
+}
+
+const DEFAULT_AUTOPILOT_STATE: AutopilotState = {
+  hysteresis: 1.0,
+  cooldown_minutes: 10,
+  slots: {
+    cool: {
+      enabled: true,
+      photoperiod: 'both',
+      thermostatMode: 'shelly_master',
+      temp_set: 16,
+      windspeed: 'high',
+      windshakeH: 'keep',
+      Sleeping_mode: 'keep',
+      timerMinutes: 0,
+    },
+    heat: {
+      enabled: true,
+      photoperiod: 'both',
+      thermostatMode: 'shelly_master',
+      temp_set: 31,
+      windspeed: 'med',
+      windshakeH: 'keep',
+      Sleeping_mode: 'keep',
+      timerMinutes: 0,
+    },
+    dry: {
+      enabled: true,
+      photoperiod: 'both',
+      thermostatMode: 'shelly_master',
+      temp_set: 22,
+      windspeed: 'low',
+      windshakeH: 'keep',
+      Sleeping_mode: 'keep',
+      timerMinutes: 0,
+    },
+    off: {
+      enabled: true,
+      photoperiod: 'both',
+      thermostatMode: 'shelly_master',
+      temp_set: 24,
+      windspeed: 'keep',
+      windshakeH: 'keep',
+      Sleeping_mode: 'keep',
+      timerMinutes: 0,
+    },
+  },
+};
+
+const AUTOPILOT_RULE_NAMES: Record<AutopilotSlotKey, string> = {
+  cool: 'Aire Portátil — Enfriar (Sobre Máx Consigna)',
+  heat: 'Aire Portátil — Calefaccionar (Bajo Mín Consigna)',
+  dry: 'Aire Portátil — Deshumidificar (Hum Alta sin Frío)',
+  off: 'Aire Portátil — Apagar (En Rango Consigna)',
+};
+
+function parseJsonSafe(raw: any): Record<string, any> {
+  try {
+    if (typeof raw === 'string' && raw.trim().startsWith('{')) return JSON.parse(raw);
+  } catch {}
+  return {};
+}
+
+function parseTuyaPropsSafe(hexCode: any): Record<string, any> | null {
+  try {
+    if (typeof hexCode === 'string' && hexCode.startsWith('TUYA:')) {
+      return JSON.parse(hexCode.slice(5));
+    }
+  } catch {}
+  return null;
+}
+
+function getRuleAutopilotSlot(rule: any, cmds: any[]): AutopilotSlotKey | null {
+  const cmd = cmds.find(c => c.id === rule?.command_id) || rule?.broadlink_commands;
+  const meta = parseJsonSafe(cmd?.device_ip);
+  if (meta.autopilotSlot === 'cool' || meta.autopilotSlot === 'heat' || meta.autopilotSlot === 'dry' || meta.autopilotSlot === 'off') {
+    return meta.autopilotSlot;
+  }
+  const exactEntry = (Object.entries(AUTOPILOT_RULE_NAMES) as Array<[AutopilotSlotKey, string]>).find(
+    ([, name]) => rule?.name === name
+  );
+  return exactEntry ? exactEntry[0] : null;
+}
+
+function hydrateAutopilotFromServer(rulesList: any[], cmdsList: any[]): {
+  state: AutopilotState;
+  managedRuleIds: Set<string>;
+} {
+  const next: AutopilotState = {
+    hysteresis: 1.0,
+    cooldown_minutes: 10,
+    slots: {
+      cool: { ...DEFAULT_AUTOPILOT_STATE.slots.cool },
+      heat: { ...DEFAULT_AUTOPILOT_STATE.slots.heat },
+      dry: { ...DEFAULT_AUTOPILOT_STATE.slots.dry },
+      off: { ...DEFAULT_AUTOPILOT_STATE.slots.off },
+    },
+  };
+  const managedRuleIds = new Set<string>();
+  const tuyaCmds = (cmdsList || []).filter(c => c.hex_code?.startsWith('TUYA:'));
+  let foundSharedTiming = false;
+
+  (['cool', 'heat', 'dry', 'off'] as AutopilotSlotKey[]).forEach(slotKey => {
+    const matchedRule = (rulesList || []).find(r => getRuleAutopilotSlot(r, cmdsList) === slotKey);
+    if (matchedRule) {
+      managedRuleIds.add(matchedRule.id);
+      if (!foundSharedTiming) {
+        foundSharedTiming = true;
+        if (Number.isFinite(Number(matchedRule.hysteresis))) {
+          next.hysteresis = Number(matchedRule.hysteresis);
+        }
+        if (Number.isFinite(Number(matchedRule.cooldown_minutes))) {
+          next.cooldown_minutes = Number(matchedRule.cooldown_minutes);
+        }
+      }
+      next.slots[slotKey].enabled = matchedRule.is_active !== false;
+      next.slots[slotKey].photoperiod = matchedRule.mode || 'both';
+    }
+
+    const cmd =
+      (matchedRule && (cmdsList.find(c => c.id === matchedRule.command_id) || matchedRule.broadlink_commands)) ||
+      tuyaCmds.find(c => parseJsonSafe(c.device_ip).autopilotSlot === slotKey) ||
+      tuyaCmds.find(c => {
+        const p = parseTuyaPropsSafe(c.hex_code);
+        if (!p) return false;
+        if (slotKey === 'cool') return p.Power !== false && p.mode === 'cold';
+        if (slotKey === 'heat') return p.Power !== false && p.mode === 'hot';
+        if (slotKey === 'dry') return p.Power !== false && p.mode === 'wet';
+        return p.Power === false;
+      });
+
+    if (cmd) {
+      const meta = parseJsonSafe(cmd.device_ip);
+      const props = parseTuyaPropsSafe(cmd.hex_code) || {};
+      const slot = next.slots[slotKey];
+
+      if (meta.thermostatMode === 'ac_internal' || meta.thermostatMode === 'shelly_master') {
+        slot.thermostatMode = meta.thermostatMode;
+      } else if (
+        (slotKey === 'cool' && typeof props.temp_set === 'number' && props.temp_set !== 16) ||
+        (slotKey === 'heat' && typeof props.temp_set === 'number' && props.temp_set !== 31)
+      ) {
+        slot.thermostatMode = 'ac_internal';
+      } else {
+        slot.thermostatMode = 'shelly_master';
+      }
+
+      if (typeof props.temp_set === 'number') slot.temp_set = props.temp_set;
+      if (props.windspeed === 'low' || props.windspeed === 'med' || props.windspeed === 'high') {
+        slot.windspeed = props.windspeed;
+      }
+      slot.windshakeH = props.windshakeH === true ? 'on' : props.windshakeH === false ? 'off' : 'keep';
+      slot.Sleeping_mode = props.Sleeping_mode === true ? 'on' : props.Sleeping_mode === false ? 'off' : 'keep';
+      slot.timerMinutes = slotKey === 'off' ? Number(props.TimerOn || 0) || 0 : Number(props.TimerOff || 0) || 0;
+    }
+  });
+
+  return { state: next, managedRuleIds };
+}
+
+const DEFAULT_INLINE_TUYA = {
+  commandId: '' as string,
+  power: true,
+  mode: 'cold' as 'cold' | 'hot' | 'wet' | 'wind',
+  thermostatMode: 'shelly_master' as TuyaThermostatMode,
+  temp_set: 16,
+  windspeed: 'high' as 'low' | 'med' | 'high' | 'keep',
+  windshakeH: 'keep' as TriStateToggle,
+  Sleeping_mode: 'keep' as TriStateToggle,
+  timerMinutes: 0,
+};
+
 const DEFAULT_RULE_FORM = {
   id: '' as string,
   name: '',
@@ -246,13 +442,15 @@ const DEFAULT_RULE_FORM = {
   threshold_value: 27,
   hysteresis: 1.0,
   cooldown_minutes: 10,
-  priority: 1,
+  priority: 5,
   action_type: 'activate',
   hasSecondary: false,
   secondary_parameter: 'temperature',
   secondary_condition: 'gte',
   secondary_threshold_source: 'profile_min',
   secondary_threshold_value: 24,
+  actionMode: 'tuya_custom' as 'tuya_custom' | 'existing',
+  tuyaAction: { ...DEFAULT_INLINE_TUYA },
   command_id: '',
   is_active: true,
 };
@@ -262,6 +460,9 @@ export default function ClimateAutomationPanel() {
   const [profiles, setProfiles] = useState<any[]>([]);
   const [activeProfile, setActiveProfile] = useState<any>(null);
   const hasUnsavedProfileEdits = useRef(false);
+  const hasUnsavedAutopilotEdits = useRef(false);
+  const [autopilotState, setAutopilotState] = useState<AutopilotState>(DEFAULT_AUTOPILOT_STATE);
+  const [savingAutopilot, setSavingAutopilot] = useState(false);
   const [rules, setRules] = useState<any[]>([]);
   const [commands, setCommands] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
@@ -279,7 +480,7 @@ export default function ClimateAutomationPanel() {
     name: 'Floración Temprana',
   });
 
-  // Modal Crear / Editar Regla
+  // Modal Crear / Editar Regla Avanzada
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
   const [ruleForm, setRuleForm] = useState({ ...DEFAULT_RULE_FORM });
 
@@ -296,8 +497,13 @@ export default function ClimateAutomationPanel() {
         if (!hasUnsavedProfileEdits.current) {
           setActiveProfile(active);
         }
-        setRules(data.rules || []);
-        setCommands(data.commands || []);
+        const fetchedRules = data.rules || [];
+        const fetchedCmds = data.commands || [];
+        setRules(fetchedRules);
+        setCommands(fetchedCmds);
+        if (!hasUnsavedAutopilotEdits.current) {
+          setAutopilotState(hydrateAutopilotFromServer(fetchedRules, fetchedCmds).state);
+        }
         setLogs(data.logs || []);
         setLatestTelemetry(data.latestTelemetry || null);
         if (typeof data.isLightOn === 'boolean') {
@@ -469,12 +675,18 @@ export default function ClimateAutomationPanel() {
   const openNewRuleModal = () => {
     setRuleForm({
       ...DEFAULT_RULE_FORM,
-      priority: rules.length + 1,
+      tuyaAction: { ...DEFAULT_INLINE_TUYA },
+      priority: Math.max(5, rules.length + 1),
     });
     setIsRuleModalOpen(true);
   };
 
   const openEditRuleModal = (rule: any) => {
+    const matchedCmd = commands.find(c => c.id === rule.command_id) || rule.broadlink_commands;
+    const isTuya = Boolean(matchedCmd?.hex_code?.startsWith('TUYA:'));
+    const tuyaProps = isTuya ? parseTuyaPropsSafe(matchedCmd.hex_code) || {} : {};
+    const cmdMeta = isTuya ? parseJsonSafe(matchedCmd.device_ip) : {};
+
     setRuleForm({
       id: rule.id || '',
       name: rule.name || '',
@@ -494,10 +706,79 @@ export default function ClimateAutomationPanel() {
       secondary_threshold_value: Number.isFinite(Number(rule.secondary_threshold_value))
         ? Number(rule.secondary_threshold_value)
         : 24,
+      actionMode: isTuya ? 'tuya_custom' : 'existing',
+      tuyaAction: isTuya
+        ? {
+            commandId: matchedCmd.id || '',
+            power: tuyaProps.Power !== false,
+            mode:
+              tuyaProps.mode === 'cold' || tuyaProps.mode === 'hot' || tuyaProps.mode === 'wet' || tuyaProps.mode === 'wind'
+                ? tuyaProps.mode
+                : 'cold',
+            thermostatMode:
+              cmdMeta.thermostatMode === 'ac_internal' || cmdMeta.thermostatMode === 'shelly_master'
+                ? cmdMeta.thermostatMode
+                : (tuyaProps.mode === 'cold' && tuyaProps.temp_set === 16) || (tuyaProps.mode === 'hot' && tuyaProps.temp_set === 31)
+                ? 'shelly_master'
+                : 'ac_internal',
+            temp_set: typeof tuyaProps.temp_set === 'number' ? tuyaProps.temp_set : 23,
+            windspeed:
+              tuyaProps.windspeed === 'low' || tuyaProps.windspeed === 'med' || tuyaProps.windspeed === 'high'
+                ? tuyaProps.windspeed
+                : 'keep',
+            windshakeH: tuyaProps.windshakeH === true ? 'on' : tuyaProps.windshakeH === false ? 'off' : 'keep',
+            Sleeping_mode: tuyaProps.Sleeping_mode === true ? 'on' : tuyaProps.Sleeping_mode === false ? 'off' : 'keep',
+            timerMinutes:
+              tuyaProps.Power === false
+                ? Number(tuyaProps.TimerOn || 0) || 0
+                : Number(tuyaProps.TimerOff || 0) || 0,
+          }
+        : { ...DEFAULT_INLINE_TUYA },
       command_id: rule.command_id || '',
       is_active: rule.is_active !== false,
     });
     setIsRuleModalOpen(true);
+  };
+
+  const updateAutopilotSlot = (slotKey: AutopilotSlotKey, patch: Partial<AutopilotSlotConfig>) => {
+    hasUnsavedAutopilotEdits.current = true;
+    setAutopilotState(prev => ({
+      ...prev,
+      slots: {
+        ...prev.slots,
+        [slotKey]: { ...prev.slots[slotKey], ...patch },
+      },
+    }));
+  };
+
+  const handleSyncAutopilot = async () => {
+    setSavingAutopilot(true);
+    try {
+      const res = await fetch('/api/iot/climate-automation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'sync_tuya_autopilot',
+          profileId: activeProfile?.id || null,
+          hysteresis: autopilotState.hysteresis,
+          cooldown_minutes: autopilotState.cooldown_minutes,
+          slots: autopilotState.slots,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        hasUnsavedAutopilotEdits.current = false;
+        setStatusMsg('Piloto automático 4-en-1 del Aire Portátil sincronizado con tus Consignas Shelly H&T.');
+        setTimeout(() => setStatusMsg(''), 4500);
+        fetchData();
+      } else {
+        alert(data.error || 'Error guardando piloto automático.');
+      }
+    } catch (e: any) {
+      alert(e.message || 'Error de red guardando piloto automático.');
+    } finally {
+      setSavingAutopilot(false);
+    }
   };
 
   const applyRuleTemplate = (tpl: 'cool' | 'heat' | 'dry' | 'off') => {
@@ -557,8 +838,12 @@ export default function ClimateAutomationPanel() {
   };
 
   const handleSaveRule = async () => {
-    if (!ruleForm.name.trim() || !ruleForm.command_id) {
-      alert("Por favor completa el nombre y selecciona un comando o secuencia.");
+    if (!ruleForm.name.trim()) {
+      alert("Por favor completa el nombre descriptivo de la regla.");
+      return;
+    }
+    if (ruleForm.actionMode === 'existing' && !ruleForm.command_id) {
+      alert("Por favor selecciona un comando o secuencia.");
       return;
     }
 
@@ -588,6 +873,42 @@ export default function ClimateAutomationPanel() {
       }
     }
 
+    let tuyaActionPayload: any = undefined;
+    if (ruleForm.actionMode === 'tuya_custom') {
+      const ta = ruleForm.tuyaAction;
+      const props: Record<string, any> = ta.power
+        ? {
+            Power: true,
+            mode: ta.mode,
+            ...(ta.mode === 'cold' || ta.mode === 'hot'
+              ? {
+                  temp_set:
+                    ta.thermostatMode === 'shelly_master'
+                      ? ta.mode === 'cold'
+                        ? 16
+                        : 31
+                      : ta.temp_set,
+                }
+              : {}),
+            ...(ta.windspeed !== 'keep' ? { windspeed: ta.windspeed } : {}),
+            ...(ta.windshakeH !== 'keep' ? { windshakeH: ta.windshakeH === 'on' } : {}),
+            ...(ta.Sleeping_mode !== 'keep' ? { Sleeping_mode: ta.Sleeping_mode === 'on' } : {}),
+            ...(ta.timerMinutes > 0 ? { TimerOff: ta.timerMinutes } : {}),
+          }
+        : {
+            Power: false,
+            ...(ta.timerMinutes > 0 ? { TimerOn: ta.timerMinutes } : {}),
+          };
+
+      tuyaActionPayload = {
+        commandId: ta.commandId || undefined,
+        name: `Aire Portátil — ${ruleForm.name.trim()}`,
+        properties: props,
+        thermostatMode:
+          ta.power && (ta.mode === 'cold' || ta.mode === 'hot') ? ta.thermostatMode : undefined,
+      };
+    }
+
     setSaving(true);
     try {
       const payloadRule: any = {
@@ -601,12 +922,17 @@ export default function ClimateAutomationPanel() {
         hysteresis: Number(ruleForm.hysteresis) || 0,
         cooldown_minutes: Number(ruleForm.cooldown_minutes) || 10,
         priority: Number(ruleForm.priority) || 10,
-        action_type: ruleForm.action_type,
+        action_type:
+          ruleForm.actionMode === 'tuya_custom'
+            ? ruleForm.tuyaAction.power
+              ? 'activate'
+              : 'deactivate'
+            : ruleForm.action_type,
         secondary_parameter: ruleForm.hasSecondary ? ruleForm.secondary_parameter : null,
         secondary_condition: ruleForm.hasSecondary ? ruleForm.secondary_condition : null,
         secondary_threshold_source: ruleForm.hasSecondary ? ruleForm.secondary_threshold_source : 'manual',
         secondary_threshold_value: fallbackSecondary,
-        command_id: ruleForm.command_id,
+        command_id: ruleForm.actionMode === 'existing' ? ruleForm.command_id : (ruleForm.tuyaAction.commandId || null),
         is_active: ruleForm.is_active,
       };
       if (ruleForm.id) {
@@ -619,12 +945,13 @@ export default function ClimateAutomationPanel() {
         body: JSON.stringify({
           action: 'save_rule',
           rule: payloadRule,
+          tuyaAction: tuyaActionPayload,
         }),
       });
       const data = await res.json();
       if (data.success) {
         setIsRuleModalOpen(false);
-        setRuleForm({ ...DEFAULT_RULE_FORM });
+        setRuleForm({ ...DEFAULT_RULE_FORM, tuyaAction: { ...DEFAULT_INLINE_TUYA } });
         setStatusMsg(payloadRule.id ? "Regla actualizada con éxito." : "Regla creada y vinculada al motor climático.");
         setTimeout(() => setStatusMsg(""), 3500);
         fetchData();
@@ -637,6 +964,20 @@ export default function ClimateAutomationPanel() {
       setSaving(false);
     }
   };
+
+  const { managedRuleIds } = hydrateAutopilotFromServer(rules, commands);
+  const advancedRules = rules.filter(r => !managedRuleIds.has(r.id));
+  const autopilotActiveCount = (['cool', 'heat', 'dry', 'off'] as AutopilotSlotKey[]).filter(
+    k => autopilotState.slots[k].enabled
+  ).length;
+  const otherEquipmentKeys = Array.from(
+    new Set([
+      ...Object.keys(equipmentStates).filter(eq => eq !== 'Aire Portátil'),
+      ...(executingSequence?.equipment && executingSequence.equipment !== 'Aire Portátil'
+        ? [executingSequence.equipment]
+        : []),
+    ])
+  );
 
   const linkedRulesCount = rules.filter(
     r =>
@@ -768,13 +1109,16 @@ export default function ClimateAutomationPanel() {
         </div>
       </div>
 
-      {/* ESTADO ACTIVO DE EQUIPOS IR (BROADLINK) */}
-      {(Object.keys(equipmentStates).length > 0 || executingSequence) && (
+      {/* CONTROL EN VIVO: AIRE PORTÁTIL WI-FI (TUYA / SMARTLIFE) */}
+      <TuyaAcPanel onStateChanged={fetchData} />
+
+      {/* ESTADO ACTIVO DE OTROS EQUIPOS (IR BROADLINK) */}
+      {otherEquipmentKeys.length > 0 && (
         <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 shadow-lg">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider flex items-center gap-2">
               <Cpu className="w-4 h-4 text-emerald-400" />
-              Estado Activo de Equipos (Wi-Fi Tuya &amp; IR Broadlink)
+              Estado Activo de Otros Equipos (IR Broadlink)
             </span>
             <span className="text-[11px] text-neutral-500">
               Última secuencia o comando aplicado por equipo
@@ -782,12 +1126,7 @@ export default function ClimateAutomationPanel() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {Array.from(
-              new Set([
-                ...Object.keys(equipmentStates),
-                ...(executingSequence?.equipment ? [executingSequence.equipment] : []),
-              ])
-            ).map(eq => {
+            {otherEquipmentKeys.map(eq => {
               const st = equipmentStates[eq];
               const isExec = executingSequence?.equipment === eq;
               const isOn = st?.powerState === 'on';
@@ -1097,16 +1436,328 @@ export default function ClimateAutomationPanel() {
         </div>
       )}
 
-      {/* REGLAS DE AUTOMATIZACION */}
+      {/* PILOTO AUTOMÁTICO 4-EN-1 DEL AIRE PORTÁTIL (GOBERNADO POR CONSIGNAS SHELLY H&T) */}
+      {activeProfile && (
+        <div className="bg-neutral-900 border border-cyan-900/40 rounded-xl p-6 shadow-xl space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h3 className="text-xl font-bold text-white flex items-center gap-2">
+                  <Wifi className="w-5 h-5 text-cyan-400" />
+                  Piloto Automático 4-en-1: Aire Portátil (Shelly H&amp;T → Tuya Wi-Fi)
+                </h3>
+                {managedRuleIds.size > 0 ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-700/50">
+                    🟢 Sincronizado con Consignas ({autopilotActiveCount}/4 modos activos)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-700/50">
+                    Pendiente de activar — Guardá para vincular al Shelly H&amp;T
+                  </span>
+                )}
+              </div>
+              <p className="text-sm text-neutral-400 mt-1">
+                Cada lectura de Temperatura y Humedad del <strong className="text-emerald-300">Shelly H&amp;T</strong> se compara contra tus Consignas arriba para elegir por prioridad (<strong className="text-cyan-300">P1 Frío → P2 Calor → P3 Deshumidificar → P4 Apagar</strong>) con todas las opciones del aire en un solo lugar.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {(
+              [
+                {
+                  key: 'cool' as AutopilotSlotKey,
+                  prio: 'P1',
+                  title: 'Modo Frío (Sobre Máx. Consigna)',
+                  icon: Snowflake,
+                  borderClass: 'border-cyan-900/50',
+                  accentText: 'text-cyan-300',
+                  triggerPreview: `☀️ Temp > ${activeProfile.day_temp_max}°C  |  🌙 Temp > ${activeProfile.night_temp_max}°C`,
+                },
+                {
+                  key: 'heat' as AutopilotSlotKey,
+                  prio: 'P2',
+                  title: 'Modo Calor (Bajo Mín. Consigna)',
+                  icon: Flame,
+                  borderClass: 'border-orange-900/50',
+                  accentText: 'text-orange-300',
+                  triggerPreview: `☀️ Temp < ${activeProfile.day_temp_min}°C  |  🌙 Temp < ${activeProfile.night_temp_min}°C`,
+                },
+                {
+                  key: 'dry' as AutopilotSlotKey,
+                  prio: 'P3',
+                  title: 'Modo Deshumidificar (Hum Alta sin Frío)',
+                  icon: Droplets,
+                  borderClass: 'border-blue-900/50',
+                  accentText: 'text-blue-300',
+                  triggerPreview: `☀️ Hum > ${activeProfile.day_humidity_max}% y T >= ${activeProfile.day_temp_min}°C  |  🌙 Hum > ${activeProfile.night_humidity_max}% y T >= ${activeProfile.night_temp_min}°C`,
+                },
+                {
+                  key: 'off' as AutopilotSlotKey,
+                  prio: 'P4',
+                  title: 'Apagar Aire (Al Volver a Rango Consigna)',
+                  icon: Power,
+                  borderClass: 'border-red-900/40',
+                  accentText: 'text-red-300',
+                  triggerPreview: `☀️ ${activeProfile.day_temp_min}–${activeProfile.day_temp_max}°C y H <= ${activeProfile.day_humidity_max}% (con margen histéresis)`,
+                },
+              ] as const
+            ).map(card => {
+              const Icon = card.icon;
+              const cfg = autopilotState.slots[card.key];
+              const isTempMode = card.key === 'cool' || card.key === 'heat';
+
+              return (
+                <div
+                  key={card.key}
+                  className={`bg-neutral-950/75 border ${card.borderClass} rounded-xl p-4 space-y-3 ${
+                    !cfg.enabled ? 'opacity-60' : ''
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 text-xs font-mono font-bold text-white">
+                          {card.prio}
+                        </span>
+                        <Icon className={`w-4 h-4 ${card.accentText}`} />
+                        <h4 className="font-bold text-sm text-white">{card.title}</h4>
+                      </div>
+                      <div className="text-[11px] font-mono text-emerald-300/90 mt-1">
+                        {card.triggerPreview}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => updateAutopilotSlot(card.key, { enabled: !cfg.enabled })}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border shrink-0 transition-colors ${
+                        cfg.enabled
+                          ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400'
+                      }`}
+                    >
+                      {cfg.enabled ? 'ACTIVO' : 'PAUSADO'}
+                    </button>
+                  </div>
+
+                  {card.key !== 'off' ? (
+                    <div className="space-y-2.5 pt-2 border-t border-neutral-800/80 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] text-neutral-400 block mb-1">Fotoperiodo</label>
+                          <select
+                            value={cfg.photoperiod}
+                            onChange={e => updateAutopilotSlot(card.key, { photoperiod: e.target.value as any })}
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                          >
+                            <option value="both">Día y Noche</option>
+                            <option value="day">☀️ Solo Día</option>
+                            <option value="night">🌙 Solo Noche</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] text-neutral-400 block mb-1">Velocidad Turbina</label>
+                          <select
+                            value={cfg.windspeed}
+                            onChange={e => updateAutopilotSlot(card.key, { windspeed: e.target.value as any })}
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                          >
+                            <option value="low">Baja</option>
+                            <option value="med">Media</option>
+                            <option value="high">Alta</option>
+                            <option value="keep">Sin cambio</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {isTempMode && (
+                        <div className="bg-neutral-900/70 border border-neutral-800 rounded-lg p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-neutral-400 flex items-center gap-1">
+                              <Target className="w-3 h-3 text-emerald-400" />
+                              Control de Corte (°C):
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => updateAutopilotSlot(card.key, { thermostatMode: 'shelly_master' })}
+                                className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                  cfg.thermostatMode === 'shelly_master'
+                                    ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
+                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                }`}
+                              >
+                                Maestro Shelly H&amp;T ({card.key === 'cool' ? '16°C' : '31°C'})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateAutopilotSlot(card.key, {
+                                    thermostatMode: 'ac_internal',
+                                    temp_set: cfg.temp_set === 16 || cfg.temp_set === 31 ? (card.key === 'cool' ? 23 : 21) : cfg.temp_set,
+                                  })
+                                }
+                                className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                  cfg.thermostatMode === 'ac_internal'
+                                    ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
+                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                }`}
+                              >
+                                Interno AC
+                              </button>
+                              {cfg.thermostatMode === 'ac_internal' && (
+                                <input
+                                  type="number"
+                                  min={16}
+                                  max={31}
+                                  value={cfg.temp_set}
+                                  onChange={e =>
+                                    updateAutopilotSlot(card.key, {
+                                      temp_set: Math.min(31, Math.max(16, parseInt(e.target.value || '23', 10) || 23)),
+                                    })
+                                  }
+                                  className="w-14 bg-neutral-950 border border-cyan-700 rounded px-2 py-0.5 text-white text-xs font-mono text-center"
+                                />
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="text-[11px] text-neutral-400 block mb-1">Oscilación</label>
+                          <select
+                            value={cfg.windshakeH}
+                            onChange={e => updateAutopilotSlot(card.key, { windshakeH: e.target.value as TriStateToggle })}
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
+                          >
+                            <option value="keep">No tocar</option>
+                            <option value="on">Activar</option>
+                            <option value="off">Apagar</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] text-neutral-400 block mb-1">Modo Sleep</label>
+                          <select
+                            value={cfg.Sleeping_mode}
+                            onChange={e => updateAutopilotSlot(card.key, { Sleeping_mode: e.target.value as TriStateToggle })}
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
+                          >
+                            <option value="keep">No tocar</option>
+                            <option value="on">Activar</option>
+                            <option value="off">Apagar</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] text-neutral-400 block mb-1">Timer Off (min)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={1440}
+                            value={cfg.timerMinutes}
+                            onChange={e =>
+                              updateAutopilotSlot(card.key, {
+                                timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
+                              })
+                            }
+                            placeholder="0 = Sin timer"
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="pt-2 border-t border-neutral-800/80 text-xs space-y-2">
+                      <p className="text-neutral-400">
+                        Apaga el Aire Portátil apenas el <strong className="text-emerald-300">Shelly H&amp;T</strong> confirma que Temperatura y Humedad volvieron dentro de la Consigna activa.
+                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-neutral-400">Timer Auto-Reencendido (opcional, min):</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={cfg.timerMinutes}
+                          onChange={e =>
+                            updateAutopilotSlot('off', {
+                              timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
+                            })
+                          }
+                          className="w-24 bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1 text-white text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-3 border-t border-neutral-800">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <div className="flex items-center gap-2">
+                <label className="text-neutral-400">Histéresis retorno (°C):</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  max={5}
+                  value={autopilotState.hysteresis}
+                  onChange={e => {
+                    hasUnsavedAutopilotEdits.current = true;
+                    setAutopilotState(prev => ({ ...prev, hysteresis: parseFloat(e.target.value) || 0 }));
+                  }}
+                  className="w-20 bg-neutral-950 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="text-neutral-400">Protección compresor (min):</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={autopilotState.cooldown_minutes}
+                  onChange={e => {
+                    hasUnsavedAutopilotEdits.current = true;
+                    setAutopilotState(prev => ({
+                      ...prev,
+                      cooldown_minutes: Math.max(1, parseInt(e.target.value || '10', 10) || 10),
+                    }));
+                  }}
+                  className="w-20 bg-neutral-950 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSyncAutopilot}
+              disabled={savingAutopilot}
+              className="px-5 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-lg flex items-center justify-center gap-2"
+            >
+              {savingAutopilot ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+              {savingAutopilot ? 'Sincronizando...' : 'Guardar Piloto Automático del Aire Portátil'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* REGLAS AVANZADAS & OTROS EQUIPOS (CUSTOM / BROADLINK IR) */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-6 shadow-xl">
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6">
           <div>
             <h3 className="text-xl font-bold text-white flex items-center gap-2">
               <Zap className="w-5 h-5 text-amber-400" />
-              Reglas de Automatización Broadlink (Motor por Prioridad)
+              Reglas Avanzadas &amp; Otros Equipos (Custom / IR Broadlink)
             </h3>
             <p className="text-sm text-neutral-400 mt-1">
-              Vincula las lecturas de los Shelly con las Consignas del perfil activo, prioridad entre modos y protección de compresor.
+              Reglas personalizadas adicionales (ej: VPD, Ventilador nocturno, Modo Sleep) o comandos IR de otros equipos, siempre medidos desde el Shelly H&amp;T.
             </p>
           </div>
           <button
@@ -1114,17 +1765,17 @@ export default function ClimateAutomationPanel() {
             className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-all shadow-md flex items-center gap-2 self-start sm:self-auto"
           >
             <Plus className="w-4 h-4" />
-            Nueva Regla
+            Nueva Regla Avanzada
           </button>
         </div>
 
-        {rules.length === 0 ? (
-          <div className="p-8 border border-dashed border-neutral-800 rounded-xl text-center text-neutral-500">
-            No hay reglas configuradas aún. Haz clic en &quot;Nueva Regla&quot; para crear la primera.
+        {advancedRules.length === 0 ? (
+          <div className="p-6 border border-dashed border-neutral-800 rounded-xl text-center text-neutral-500 text-sm">
+            No hay reglas personalizadas adicionales fuera del Piloto Automático 4-en-1. Usá &quot;+ Nueva Regla Avanzada&quot; si querés sumar acciones extra (por VPD, horario nocturno o equipos Broadlink IR).
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {rules.map(rule => {
+            {advancedRules.map(rule => {
               const matchedCmd =
                 commands.find(c => c.id === rule.command_id) || rule.broadlink_commands;
               const cmdMeta = matchedCmd ? parseCommandMeta(matchedCmd) : null;
@@ -1833,68 +2484,323 @@ export default function ClimateAutomationPanel() {
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs text-neutral-400 block mb-1">
-                  Escena Wi-Fi (Tuya) o Comando / Secuencia Broadlink a Disparar
-                </label>
-                <select
-                  value={ruleForm.command_id}
-                  onChange={e => setRuleForm({ ...ruleForm, command_id: e.target.value })}
-                  className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-white text-sm font-medium text-emerald-400"
-                >
-                  <option value="">Selecciona una escena Wi-Fi, comando o secuencia...</option>
-                  {(() => {
-                    const tuyaCmds = commands.filter(c => c.hex_code?.startsWith('TUYA:'));
-                    const macros = commands.filter(c => c.hex_code?.startsWith('MACRO:'));
-                    const singles = commands.filter(
-                      c => !c.hex_code?.startsWith('MACRO:') && !c.hex_code?.startsWith('TUYA:')
-                    );
-                    const groups: Record<string, Array<{ cmd: any; order: number }>> = {};
-                    singles.forEach((cmd, idx) => {
-                      const meta = parseCommandMeta(cmd, idx);
-                      if (!groups[meta.equipment]) groups[meta.equipment] = [];
-                      groups[meta.equipment].push({ cmd, order: meta.order });
-                    });
-                    Object.keys(groups).forEach(eq => {
-                      groups[eq].sort((a, b) => a.order - b.order);
-                    });
+              {/* ACCIÓN A EJECUTAR: PERSONALIZADA TUYA WI-FI O COMANDO EXISTENTE */}
+              <div className="bg-neutral-950/60 border border-neutral-800 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                    Acción a Disparar cuando se cumpla la condición
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setRuleForm({ ...ruleForm, actionMode: 'tuya_custom' })}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                        ruleForm.actionMode === 'tuya_custom'
+                          ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                          : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+                      }`}
+                    >
+                      📶 Aire Portátil Wi-Fi (Full Tuya)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRuleForm({ ...ruleForm, actionMode: 'existing' })}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                        ruleForm.actionMode === 'existing'
+                          ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
+                          : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+                      }`}
+                    >
+                      📦 Comando / IR Guardado
+                    </button>
+                  </div>
+                </div>
 
-                    return (
+                {ruleForm.actionMode === 'tuya_custom' ? (
+                  <div className="space-y-3 pt-2 border-t border-neutral-800/80 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRuleForm({
+                            ...ruleForm,
+                            tuyaAction: { ...ruleForm.tuyaAction, power: true, timerMinutes: 0 },
+                          })
+                        }
+                        className={`py-2 px-3 rounded-lg border font-bold ${
+                          ruleForm.tuyaAction.power
+                            ? 'bg-emerald-600/20 border-emerald-500 text-emerald-200'
+                            : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+                        }`}
+                      >
+                        🟢 Encender y Setear Parámetros
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRuleForm({
+                            ...ruleForm,
+                            tuyaAction: { ...ruleForm.tuyaAction, power: false, timerMinutes: 0 },
+                          })
+                        }
+                        className={`py-2 px-3 rounded-lg border font-bold ${
+                          !ruleForm.tuyaAction.power
+                            ? 'bg-red-600/20 border-red-500 text-red-200'
+                            : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+                        }`}
+                      >
+                        🔴 Apagar Aire Portátil
+                      </button>
+                    </div>
+
+                    {ruleForm.tuyaAction.power ? (
                       <>
-                        {tuyaCmds.length > 0 && (
-                          <optgroup label="📶 Aire Portátil Wi-Fi (SmartLife / Tuya)">
-                            {tuyaCmds.map(cmd => (
-                              <option key={cmd.id} value={cmd.id}>
-                                📶 {cmd.name}
-                              </option>
-                            ))}
-                          </optgroup>
+                        <div className="grid grid-cols-4 gap-2">
+                          {(
+                            [
+                              { id: 'cold', label: '❄️ Frío' },
+                              { id: 'hot', label: '🔥 Calor' },
+                              { id: 'wet', label: '💧 Deshum' },
+                              { id: 'wind', label: '💨 Ventilador' },
+                            ] as const
+                          ).map(m => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() =>
+                                setRuleForm({
+                                  ...ruleForm,
+                                  tuyaAction: { ...ruleForm.tuyaAction, mode: m.id },
+                                })
+                              }
+                              className={`py-2 px-2 rounded-lg border font-semibold ${
+                                ruleForm.tuyaAction.mode === m.id
+                                  ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                                  : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {(ruleForm.tuyaAction.mode === 'cold' || ruleForm.tuyaAction.mode === 'hot') && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-neutral-900/70 border border-neutral-800 rounded-lg p-2.5">
+                            <span className="text-neutral-400">Corte (°C):</span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRuleForm({
+                                    ...ruleForm,
+                                    tuyaAction: { ...ruleForm.tuyaAction, thermostatMode: 'shelly_master' },
+                                  })
+                                }
+                                className={`px-2 py-1 rounded border font-semibold ${
+                                  ruleForm.tuyaAction.thermostatMode === 'shelly_master'
+                                    ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
+                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                }`}
+                              >
+                                Maestro Shelly H&amp;T ({ruleForm.tuyaAction.mode === 'cold' ? '16°C' : '31°C'})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRuleForm({
+                                    ...ruleForm,
+                                    tuyaAction: { ...ruleForm.tuyaAction, thermostatMode: 'ac_internal' },
+                                  })
+                                }
+                                className={`px-2 py-1 rounded border font-semibold ${
+                                  ruleForm.tuyaAction.thermostatMode === 'ac_internal'
+                                    ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
+                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                }`}
+                              >
+                                Interno AC
+                              </button>
+                              {ruleForm.tuyaAction.thermostatMode === 'ac_internal' && (
+                                <input
+                                  type="number"
+                                  min={16}
+                                  max={31}
+                                  value={ruleForm.tuyaAction.temp_set}
+                                  onChange={e =>
+                                    setRuleForm({
+                                      ...ruleForm,
+                                      tuyaAction: {
+                                        ...ruleForm.tuyaAction,
+                                        temp_set: Math.min(31, Math.max(16, parseInt(e.target.value || '23', 10) || 23)),
+                                      },
+                                    })
+                                  }
+                                  className="w-14 bg-neutral-950 border border-cyan-700 rounded px-2 py-0.5 text-white font-mono text-center"
+                                />
+                              )}
+                            </div>
+                          </div>
                         )}
-                        {macros.length > 0 && (
-                          <optgroup label="🔄 Secuencias Guardadas (Macros IR)">
-                            {macros.map(cmd => {
-                              const mMeta = parseCommandMeta(cmd);
-                              return (
-                                <option key={cmd.id} value={cmd.id}>
-                                  🔄 [{mMeta.equipment}] {cmd.name}
-                                </option>
-                              );
-                            })}
-                          </optgroup>
-                        )}
-                        {Object.entries(groups).map(([eq, list]) => (
-                          <optgroup key={eq} label={`📦 Equipo IR: ${eq}`}>
-                            {list.map((item, idx) => (
-                              <option key={item.cmd.id} value={item.cmd.id}>
-                                #{idx + 1} ⚡ [{eq}] {item.cmd.name}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ))}
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div>
+                            <label className="text-[11px] text-neutral-400 block mb-1">Turbina</label>
+                            <select
+                              value={ruleForm.tuyaAction.windspeed}
+                              onChange={e =>
+                                setRuleForm({
+                                  ...ruleForm,
+                                  tuyaAction: { ...ruleForm.tuyaAction, windspeed: e.target.value as any },
+                                })
+                              }
+                              className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white"
+                            >
+                              <option value="low">Baja</option>
+                              <option value="med">Media</option>
+                              <option value="high">Alta</option>
+                              <option value="keep">Sin cambio</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] text-neutral-400 block mb-1">Oscilación</label>
+                            <select
+                              value={ruleForm.tuyaAction.windshakeH}
+                              onChange={e =>
+                                setRuleForm({
+                                  ...ruleForm,
+                                  tuyaAction: { ...ruleForm.tuyaAction, windshakeH: e.target.value as TriStateToggle },
+                                })
+                              }
+                              className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white"
+                            >
+                              <option value="keep">No tocar</option>
+                              <option value="on">Activar</option>
+                              <option value="off">Apagar</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] text-neutral-400 block mb-1">Modo Sleep</label>
+                            <select
+                              value={ruleForm.tuyaAction.Sleeping_mode}
+                              onChange={e =>
+                                setRuleForm({
+                                  ...ruleForm,
+                                  tuyaAction: { ...ruleForm.tuyaAction, Sleeping_mode: e.target.value as TriStateToggle },
+                                })
+                              }
+                              className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white"
+                            >
+                              <option value="keep">No tocar</option>
+                              <option value="on">Activar</option>
+                              <option value="off">Apagar</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] text-neutral-400 block mb-1">Timer Off (m)</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={1440}
+                              value={ruleForm.tuyaAction.timerMinutes}
+                              onChange={e =>
+                                setRuleForm({
+                                  ...ruleForm,
+                                  tuyaAction: {
+                                    ...ruleForm.tuyaAction,
+                                    timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
+                                  },
+                                })
+                              }
+                              className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white font-mono"
+                            />
+                          </div>
+                        </div>
                       </>
-                    );
-                  })()}
-                </select>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 bg-neutral-900/70 border border-neutral-800 rounded-lg p-2.5">
+                        <span className="text-neutral-400">Timer Re-encendido Opcional (min):</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={ruleForm.tuyaAction.timerMinutes}
+                          onChange={e =>
+                            setRuleForm({
+                              ...ruleForm,
+                              tuyaAction: {
+                                ...ruleForm.tuyaAction,
+                                timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
+                              },
+                            })
+                          }
+                          className="w-24 bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-white font-mono"
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <select
+                    value={ruleForm.command_id}
+                    onChange={e => setRuleForm({ ...ruleForm, command_id: e.target.value })}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-white text-sm font-medium text-emerald-400"
+                  >
+                    <option value="">Selecciona una escena Wi-Fi, comando o secuencia...</option>
+                    {(() => {
+                      const tuyaCmds = commands.filter(c => c.hex_code?.startsWith('TUYA:'));
+                      const macros = commands.filter(c => c.hex_code?.startsWith('MACRO:'));
+                      const singles = commands.filter(
+                        c => !c.hex_code?.startsWith('MACRO:') && !c.hex_code?.startsWith('TUYA:')
+                      );
+                      const groups: Record<string, Array<{ cmd: any; order: number }>> = {};
+                      singles.forEach((cmd, idx) => {
+                        const meta = parseCommandMeta(cmd, idx);
+                        if (!groups[meta.equipment]) groups[meta.equipment] = [];
+                        groups[meta.equipment].push({ cmd, order: meta.order });
+                      });
+                      Object.keys(groups).forEach(eq => {
+                        groups[eq].sort((a, b) => a.order - b.order);
+                      });
+
+                      return (
+                        <>
+                          {tuyaCmds.length > 0 && (
+                            <optgroup label="📶 Aire Portátil Wi-Fi (SmartLife / Tuya)">
+                              {tuyaCmds.map(cmd => (
+                                <option key={cmd.id} value={cmd.id}>
+                                  📶 {cmd.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {macros.length > 0 && (
+                            <optgroup label="🔄 Secuencias Guardadas (Macros IR)">
+                              {macros.map(cmd => {
+                                const mMeta = parseCommandMeta(cmd);
+                                return (
+                                  <option key={cmd.id} value={cmd.id}>
+                                    🔄 [{mMeta.equipment}] {cmd.name}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          )}
+                          {Object.entries(groups).map(([eq, list]) => (
+                            <optgroup key={eq} label={`📦 Equipo IR: ${eq}`}>
+                              {list.map((item, idx) => (
+                                <option key={item.cmd.id} value={item.cmd.id}>
+                                  #{idx + 1} ⚡ [{eq}] {item.cmd.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </select>
+                )}
               </div>
             </div>
 

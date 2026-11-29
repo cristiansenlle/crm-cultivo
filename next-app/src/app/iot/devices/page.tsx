@@ -5,11 +5,10 @@ import Link from 'next/link';
 import BroadlinkPanel from './BroadlinkPanel';
 import SoilConfigPanel from './SoilConfigPanel';
 import ClimateAutomationPanel from './ClimateAutomationPanel';
-import TuyaAcPanel from './TuyaAcPanel';
-import { Cpu, Zap, Radio, Sprout, Snowflake } from 'lucide-react';
+import { Cpu, Zap, Radio, Sprout } from 'lucide-react';
 
 export default function DevicesPage() {
-  const [activeTab, setActiveTab] = useState<'shelly' | 'climate' | 'tuya_ac' | 'broadlink' | 'soil'>('climate');
+  const [activeTab, setActiveTab] = useState<'shelly' | 'climate' | 'broadlink' | 'soil'>('climate');
   const [devices, setDevices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -92,8 +91,8 @@ export default function DevicesPage() {
       {/* HEADER PRINCIPAL */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 sm:gap-0">
         <div>
-          <h1 className="text-3xl font-bold text-foreground mb-1">Ecosistema IoT & Clima</h1>
-          <p className="text-gray-400 text-sm">Control integral de relés Shelly, sensores H&T, biopotenciales y automatización IR Broadlink.</p>
+          <h1 className="text-3xl font-bold text-foreground mb-1">Ecosistema IoT &amp; Clima</h1>
+          <p className="text-gray-400 text-sm">Centro unificado de Shelly H&amp;T, Aire Portátil Wi-Fi (Tuya), Consignas VPD, relés Shelly, IR Broadlink y sensores de sustrato.</p>
         </div>
         {activeTab === 'shelly' && (
           <button onClick={() => setIsModalOpen(true)} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-lg text-sm font-medium transition-all shadow-md">
@@ -113,19 +112,7 @@ export default function DevicesPage() {
           }`}
         >
           <Zap className="w-4 h-4" />
-          Automatización Climática & VPD
-        </button>
-
-        <button
-          onClick={() => setActiveTab('tuya_ac')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-            activeTab === 'tuya_ac'
-              ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-950'
-              : 'bg-neutral-900 text-neutral-400 hover:bg-neutral-800 hover:text-white'
-          }`}
-        >
-          <Snowflake className="w-4 h-4" />
-          Aire Portátil (Wi-Fi)
+          Clima &amp; Aire Portátil
         </button>
 
         <button
@@ -167,10 +154,6 @@ export default function DevicesPage() {
 
       {/* CONTENIDO SEGÚN LA PESTAÑA ACTIVA */}
       {activeTab === 'climate' && <ClimateAutomationPanel />}
-
-      {activeTab === 'tuya_ac' && (
-        <TuyaAcPanel onGoToAutomation={() => setActiveTab('climate')} />
-      )}
 
       {activeTab === 'broadlink' && <BroadlinkPanel />}
 

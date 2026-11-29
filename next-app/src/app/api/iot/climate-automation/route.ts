@@ -1,9 +1,98 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { sanitizeTuyaProperties } from '@/lib/iot/tuyaClient';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
 const supabase = createClient(supabaseUrl, supabaseKey);
+
+const TUYA_EQUIPMENT = 'Aire Portátil';
+
+type AutopilotSlotKey = 'cool' | 'heat' | 'dry' | 'off';
+
+function parseMeta(deviceIp: string | null | undefined): Record<string, any> {
+  try {
+    if (typeof deviceIp === 'string' && deviceIp.trim().startsWith('{')) {
+      return JSON.parse(deviceIp);
+    }
+  } catch {}
+  return {};
+}
+
+function parseTuyaHex(hexCode: string | null | undefined): Record<string, any> | null {
+  try {
+    if (typeof hexCode === 'string' && hexCode.startsWith('TUYA:')) {
+      return JSON.parse(hexCode.slice(5));
+    }
+  } catch {}
+  return null;
+}
+
+function findMatchingSlotCommand(slot: AutopilotSlotKey, tuyaCmds: any[]) {
+  const bySlot = tuyaCmds.find(c => parseMeta(c.device_ip).autopilotSlot === slot);
+  if (bySlot) return bySlot;
+
+  return tuyaCmds.find(c => {
+    const props = parseTuyaHex(c.hex_code);
+    if (!props) return false;
+    if (slot === 'cool') return props.Power !== false && props.mode === 'cold';
+    if (slot === 'heat') return props.Power !== false && props.mode === 'hot';
+    if (slot === 'dry') return props.Power !== false && props.mode === 'wet';
+    if (slot === 'off') return props.Power === false;
+    return false;
+  });
+}
+
+function buildAutopilotSlotPayload(slot: AutopilotSlotKey, cfg: any) {
+  const thermostatMode: 'shelly_master' | 'ac_internal' =
+    cfg?.thermostatMode === 'ac_internal' ? 'ac_internal' : 'shelly_master';
+
+  if (slot === 'off') {
+    const offProps: Record<string, any> = { Power: false };
+    const tOn = Number(cfg?.timerMinutes || 0);
+    if (Number.isFinite(tOn) && tOn > 0) offProps.TimerOn = Math.round(tOn);
+    return {
+      props: sanitizeTuyaProperties(offProps),
+      thermostatMode: undefined,
+    };
+  }
+
+  const raw: Record<string, any> = {
+    Power: true,
+    mode: slot === 'cool' ? 'cold' : slot === 'heat' ? 'hot' : 'wet',
+  };
+
+  if (slot === 'cool' || slot === 'heat') {
+    if (thermostatMode === 'shelly_master') {
+      raw.temp_set = slot === 'cool' ? 16 : 31;
+    } else {
+      raw.temp_set = Number.isFinite(Number(cfg?.temp_set))
+        ? Number(cfg.temp_set)
+        : slot === 'cool'
+        ? 23
+        : 21;
+    }
+  }
+
+  if (cfg?.windspeed && cfg.windspeed !== 'keep') {
+    raw.windspeed = cfg.windspeed;
+  }
+  if (cfg?.windshakeH === 'on' || cfg?.windshakeH === 'off') {
+    raw.windshakeH = cfg.windshakeH === 'on';
+  }
+  if (cfg?.Sleeping_mode === 'on' || cfg?.Sleeping_mode === 'off') {
+    raw.Sleeping_mode = cfg.Sleeping_mode === 'on';
+  }
+  const tOff = Number(cfg?.timerMinutes || 0);
+  if (Number.isFinite(tOff) && tOff > 0) {
+    raw.TimerOff = Math.round(tOff);
+  }
+
+  return {
+    props: sanitizeTuyaProperties(raw),
+    thermostatMode: slot === 'cool' || slot === 'heat' ? thermostatMode : undefined,
+  };
+}
 
 // GET: Obtiene perfiles, reglas, comandos disponibles y logs recientes
 export async function GET() {
@@ -19,11 +108,11 @@ export async function GET() {
       supabase.from('climate_automation_logs').select('*').order('created_at', { ascending: false }).limit(20),
       supabase.from('daily_telemetry').select('*').order('created_at', { ascending: false }).limit(1),
       supabase.from('core_iot_devices').select('*'),
-      supabase.from('device_logs').select('*').eq('source', 'mqtt_logger').order('created_at', { ascending: false }).limit(5)
+      supabase.from('device_logs').select('*').eq('source', 'mqtt_logger').order('created_at', { ascending: false }).limit(5),
     ]);
 
-    const latestLightLog = deviceLogsRes.data?.[0];
-    const isLightOn = latestLightLog ? (latestLightLog.event === 'on') : true;
+    const latestLightLog = (deviceLogsRes.data || []).find(l => l.event === 'on' || l.event === 'off') || deviceLogsRes.data?.[0];
+    const isLightOn = latestLightLog ? latestLightLog.event === 'on' : true;
 
     return NextResponse.json({
       success: true,
@@ -33,14 +122,14 @@ export async function GET() {
       logs: logsRes.data || [],
       latestTelemetry: telemetryRes.data?.[0] || null,
       devices: devicesRes.data || [],
-      isLightOn: isLightOn
+      isLightOn,
     });
   } catch (error: any) {
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
 }
 
-// POST: Actualiza perfiles, reglas o activa/desactiva automatización
+// POST: Actualiza perfiles, reglas, piloto automático 4-en-1 Tuya o activa/desactiva automatización
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -120,8 +209,247 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, message: 'Perfil eliminado con éxito' });
     }
 
+    if (action === 'sync_tuya_autopilot') {
+      const { profileId, hysteresis, cooldown_minutes, slots } = body;
+      if (!slots || typeof slots !== 'object') {
+        return NextResponse.json({ success: false, error: 'Falta configuración de slots del piloto automático.' }, { status: 400 });
+      }
+
+      const [profilesRes, cmdsRes, rulesRes] = await Promise.all([
+        supabase.from('climate_profiles').select('*'),
+        supabase.from('broadlink_commands').select('*').ilike('hex_code', 'TUYA:%').order('created_at', { ascending: true }),
+        supabase.from('climate_automation_rules').select('*'),
+      ]);
+
+      const profiles = profilesRes.data || [];
+      const activeProfile =
+        (profileId ? profiles.find(p => p.id === profileId) : null) ||
+        profiles.find(p => p.is_active) ||
+        profiles[0] ||
+        null;
+
+      const tuyaCmds = cmdsRes.data || [];
+      const existingRules = rulesRes.data || [];
+      const deviceId = (process.env.TUYA_AC_DEVICE_ID || 'bfd5f245b9296a38e88pdi').trim();
+
+      const cleanHyst = Number.isFinite(Number(hysteresis)) ? Math.max(0, Number(hysteresis)) : 1.0;
+      const cleanCooldown = Number.isFinite(Number(cooldown_minutes)) ? Math.max(1, parseInt(String(cooldown_minutes), 10)) : 10;
+
+      const SLOT_SPECS: Record<
+        AutopilotSlotKey,
+        {
+          order: number;
+          priority: number;
+          cmdName: string;
+          ruleName: string;
+          target_parameter: string;
+          condition: string;
+          threshold_source: string;
+          threshold_value: number;
+          action_type: 'activate' | 'deactivate';
+          secondary_parameter: string | null;
+          secondary_condition: string | null;
+          secondary_threshold_source: string;
+          secondary_threshold_value: number | null;
+        }
+      > = {
+        cool: {
+          order: 1,
+          priority: 1,
+          cmdName: 'Aire Portátil — Piloto Frío',
+          ruleName: 'Aire Portátil — Enfriar (Sobre Máx Consigna)',
+          target_parameter: 'temperature',
+          condition: 'greater_than',
+          threshold_source: 'profile_max',
+          threshold_value: Number(activeProfile?.day_temp_max ?? 27),
+          action_type: 'activate',
+          secondary_parameter: null,
+          secondary_condition: null,
+          secondary_threshold_source: 'manual',
+          secondary_threshold_value: null,
+        },
+        heat: {
+          order: 2,
+          priority: 2,
+          cmdName: 'Aire Portátil — Piloto Calor',
+          ruleName: 'Aire Portátil — Calefaccionar (Bajo Mín Consigna)',
+          target_parameter: 'temperature',
+          condition: 'less_than',
+          threshold_source: 'profile_min',
+          threshold_value: Number(activeProfile?.day_temp_min ?? 24),
+          action_type: 'activate',
+          secondary_parameter: null,
+          secondary_condition: null,
+          secondary_threshold_source: 'manual',
+          secondary_threshold_value: null,
+        },
+        dry: {
+          order: 3,
+          priority: 3,
+          cmdName: 'Aire Portátil — Piloto Deshumidificar',
+          ruleName: 'Aire Portátil — Deshumidificar (Hum Alta sin Frío)',
+          target_parameter: 'humidity',
+          condition: 'greater_than',
+          threshold_source: 'profile_max',
+          threshold_value: Number(activeProfile?.day_humidity_max ?? 65),
+          action_type: 'activate',
+          secondary_parameter: 'temperature',
+          secondary_condition: 'gte',
+          secondary_threshold_source: 'profile_min',
+          secondary_threshold_value: Number(activeProfile?.day_temp_min ?? 24),
+        },
+        off: {
+          order: 4,
+          priority: 4,
+          cmdName: 'Aire Portátil — Piloto Apagar',
+          ruleName: 'Aire Portátil — Apagar (En Rango Consigna)',
+          target_parameter: 'all_climate',
+          condition: 'less_than',
+          threshold_source: 'profile_in_range',
+          threshold_value: Number(activeProfile?.day_temp_max ?? 27),
+          action_type: 'deactivate',
+          secondary_parameter: null,
+          secondary_condition: null,
+          secondary_threshold_source: 'manual',
+          secondary_threshold_value: null,
+        },
+      };
+
+      const slotOrder: AutopilotSlotKey[] = ['cool', 'heat', 'dry', 'off'];
+      for (const slotKey of slotOrder) {
+        const spec = SLOT_SPECS[slotKey];
+        const cfg = slots[slotKey] || {};
+        const { props, thermostatMode } = buildAutopilotSlotPayload(slotKey, cfg);
+        const existingCmd = findMatchingSlotCommand(slotKey, tuyaCmds);
+
+        const cmdRow = {
+          name: existingCmd?.name && !parseMeta(existingCmd.device_ip).autopilotSlot ? existingCmd.name : spec.cmdName,
+          hex_code: 'TUYA:' + JSON.stringify(props),
+          device_ip: JSON.stringify({
+            equipment: TUYA_EQUIPMENT,
+            order: spec.order,
+            ip: `tuya:${deviceId}`,
+            powerEffect: slotKey === 'off' ? 'off' : 'on',
+            autopilotSlot: slotKey,
+            ...(thermostatMode ? { thermostatMode } : {}),
+          }),
+        };
+
+        let resolvedCmdId = existingCmd?.id as string | undefined;
+        if (resolvedCmdId) {
+          const { error: updCmdErr } = await supabase.from('broadlink_commands').update(cmdRow).eq('id', resolvedCmdId);
+          if (updCmdErr) throw updCmdErr;
+        } else {
+          const { data: insCmd, error: insCmdErr } = await supabase
+            .from('broadlink_commands')
+            .insert([cmdRow])
+            .select()
+            .single();
+          if (insCmdErr) throw insCmdErr;
+          resolvedCmdId = insCmd.id;
+          tuyaCmds.push(insCmd);
+        }
+
+        const existingRule =
+          existingRules.find(r => r.command_id === resolvedCmdId) ||
+          existingRules.find(r => r.name === spec.ruleName);
+
+        const rulePayload = {
+          profile_id: activeProfile?.id || null,
+          name: spec.ruleName,
+          mode: slotKey === 'off' ? 'both' : (cfg.photoperiod || 'both'),
+          target_parameter: spec.target_parameter,
+          condition: spec.condition,
+          threshold_source: spec.threshold_source,
+          threshold_value: spec.threshold_value,
+          hysteresis: cleanHyst,
+          cooldown_minutes: cleanCooldown,
+          priority: spec.priority,
+          secondary_parameter: spec.secondary_parameter,
+          secondary_condition: spec.secondary_condition,
+          secondary_threshold_source: spec.secondary_threshold_source,
+          secondary_threshold_value: spec.secondary_threshold_value,
+          action_type: spec.action_type,
+          command_id: resolvedCmdId,
+          is_active: Boolean(cfg.enabled),
+        };
+
+        if (existingRule) {
+          const { error: updRuleErr } = await supabase
+            .from('climate_automation_rules')
+            .update(rulePayload)
+            .eq('id', existingRule.id);
+          if (updRuleErr) throw updRuleErr;
+        } else {
+          const { error: insRuleErr } = await supabase
+            .from('climate_automation_rules')
+            .insert([rulePayload]);
+          if (insRuleErr) throw insRuleErr;
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: 'Piloto automático 4-en-1 del Aire Portátil sincronizado con tus Consignas Shelly H&T.',
+      });
+    }
+
     if (action === 'save_rule') {
-      const { rule } = body;
+      const { rule, tuyaAction } = body;
+      let resolvedCommandId = rule.command_id || null;
+
+      // Si la regla define una acción Wi-Fi Tuya inline, crear o actualizar su comando TUYA:
+      if (tuyaAction && tuyaAction.properties) {
+        const cleanProps = sanitizeTuyaProperties(tuyaAction.properties);
+        if (cleanProps.TimerOn === 0) delete cleanProps.TimerOn;
+        if (cleanProps.TimerOff === 0) delete cleanProps.TimerOff;
+        if (tuyaAction.thermostatMode === 'shelly_master' && cleanProps.Power !== false) {
+          if (cleanProps.mode === 'cold') cleanProps.temp_set = 16;
+          else if (cleanProps.mode === 'hot') cleanProps.temp_set = 31;
+        }
+
+        const deviceId = (process.env.TUYA_AC_DEVICE_ID || 'bfd5f245b9296a38e88pdi').trim();
+        const existingCmdId = tuyaAction.commandId || resolvedCommandId;
+        let existingMeta: Record<string, any> = {};
+        if (existingCmdId) {
+          const { data: exCmd } = await supabase
+            .from('broadlink_commands')
+            .select('*')
+            .eq('id', existingCmdId)
+            .maybeSingle();
+          if (exCmd && exCmd.hex_code?.startsWith('TUYA:')) {
+            existingMeta = parseMeta(exCmd.device_ip);
+          }
+        }
+
+        const cmdRow = {
+          name: String(tuyaAction.name || `Aire Portátil — ${rule.name || 'Personalizado'}`).trim(),
+          hex_code: 'TUYA:' + JSON.stringify(cleanProps),
+          device_ip: JSON.stringify({
+            equipment: TUYA_EQUIPMENT,
+            order: typeof existingMeta.order === 'number' ? existingMeta.order : 10,
+            ip: `tuya:${deviceId}`,
+            powerEffect: cleanProps.Power === false ? 'off' : 'on',
+            ...(existingMeta.autopilotSlot ? { autopilotSlot: existingMeta.autopilotSlot } : {}),
+            ...(tuyaAction.thermostatMode ? { thermostatMode: tuyaAction.thermostatMode } : {}),
+          }),
+        };
+
+        if (existingCmdId && Object.keys(existingMeta).length > 0) {
+          const { error: uErr } = await supabase.from('broadlink_commands').update(cmdRow).eq('id', existingCmdId);
+          if (uErr) throw uErr;
+          resolvedCommandId = existingCmdId;
+        } else {
+          const { data: iCmd, error: iErr } = await supabase
+            .from('broadlink_commands')
+            .insert([cmdRow])
+            .select()
+            .single();
+          if (iErr) throw iErr;
+          resolvedCommandId = iCmd.id;
+        }
+      }
+
       const cleanRule = {
         profile_id: rule.profile_id || null,
         name: String(rule.name || '').trim(),
@@ -141,7 +469,7 @@ export async function POST(req: Request) {
             ? Number(rule.secondary_threshold_value)
             : null,
         action_type: rule.action_type || 'auto',
-        command_id: rule.command_id || null,
+        command_id: resolvedCommandId,
         is_active: rule.is_active !== false,
       };
 
