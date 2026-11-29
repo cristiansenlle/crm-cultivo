@@ -27,8 +27,17 @@ import {
   X,
   Wand2,
   SlidersHorizontal,
+  Sun,
+  Activity,
+  Link2,
+  ArrowRight,
+  Target,
 } from 'lucide-react';
 import type { TuyaAcMode, TuyaFanSpeed, TuyaAcState } from '@/lib/iot/tuyaClient';
+
+interface TuyaAcPanelProps {
+  onGoToAutomation?: () => void;
+}
 
 const MODE_OPTIONS: Array<{
   id: TuyaAcMode;
@@ -84,12 +93,14 @@ const TIMER_PRESETS = [
 ];
 
 type TriStateToggle = 'keep' | 'on' | 'off';
+type ThermostatMode = 'shelly_master' | 'ac_internal';
 
 interface SceneFormState {
   id: string;
   name: string;
   power: boolean;
   mode: TuyaAcMode;
+  thermostatMode: ThermostatMode;
   tempSet: number;
   windspeed: TuyaFanSpeed | 'keep';
   windshakeH: TriStateToggle;
@@ -102,7 +113,8 @@ const DEFAULT_SCENE_FORM: SceneFormState = {
   name: '',
   power: true,
   mode: 'cold',
-  tempSet: 24,
+  thermostatMode: 'shelly_master',
+  tempSet: 16,
   windspeed: 'high',
   windshakeH: 'keep',
   sleepingMode: 'keep',
@@ -116,6 +128,20 @@ function parseTuyaPresetProps(hexCode: string): Record<string, any> | null {
   } catch {
     return null;
   }
+}
+
+function parsePresetThermostatMode(preset: any, props: Record<string, any> | null): ThermostatMode {
+  try {
+    if (preset?.device_ip && preset.device_ip.trim().startsWith('{')) {
+      const meta = JSON.parse(preset.device_ip);
+      if (meta.thermostatMode === 'shelly_master' || meta.thermostatMode === 'ac_internal') {
+        return meta.thermostatMode;
+      }
+    }
+  } catch {}
+  if (props?.mode === 'cold' && props?.temp_set === 16) return 'shelly_master';
+  if (props?.mode === 'hot' && props?.temp_set === 31) return 'shelly_master';
+  return 'ac_internal';
 }
 
 function buildSceneProperties(form: SceneFormState): Record<string, any> {
@@ -133,7 +159,11 @@ function buildSceneProperties(form: SceneFormState): Record<string, any> {
   };
 
   if (form.mode === 'cold' || form.mode === 'hot') {
-    payload.temp_set = Math.min(31, Math.max(16, Math.round(form.tempSet)));
+    if (form.thermostatMode === 'shelly_master') {
+      payload.temp_set = form.mode === 'cold' ? 16 : 31;
+    } else {
+      payload.temp_set = Math.min(31, Math.max(16, Math.round(form.tempSet)));
+    }
   }
   if (form.windspeed !== 'keep') {
     payload.windspeed = form.windspeed;
@@ -161,9 +191,15 @@ function generateSceneAutoName(form: SceneFormState): string {
   const modeLabel = MODE_OPTIONS.find(m => m.id === form.mode)?.label || form.mode;
   const fanLabel = FAN_OPTIONS.find(f => f.id === form.windspeed)?.label;
 
-  const parts: string[] = [modeLabel];
+  const parts: string[] = [];
   if (form.mode === 'cold' || form.mode === 'hot') {
-    parts.push(`${form.tempSet}°C`);
+    if (form.thermostatMode === 'shelly_master') {
+      parts.push(`${modeLabel} (Maestro Shelly H&T)`);
+    } else {
+      parts.push(`${modeLabel} ${form.tempSet}°C`);
+    }
+  } else {
+    parts.push(modeLabel);
   }
   if (fanLabel) {
     parts.push(`Vel. ${fanLabel}`);
@@ -183,9 +219,13 @@ function formatTimerLabel(minutes: number): string {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
-export default function TuyaAcPanel() {
+export default function TuyaAcPanel({ onGoToAutomation }: TuyaAcPanelProps) {
   const [state, setState] = useState<TuyaAcState | null>(null);
   const [presets, setPresets] = useState<any[]>([]);
+  const [shellyTelemetry, setShellyTelemetry] = useState<any>(null);
+  const [activeProfile, setActiveProfile] = useState<any>(null);
+  const [isLightOn, setIsLightOn] = useState<boolean>(true);
+  const [linkedRules, setLinkedRules] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -211,6 +251,10 @@ export default function TuyaAcPanel() {
       if (data.success && data.state) {
         setState(data.state);
         if (Array.isArray(data.presets)) setPresets(data.presets);
+        if (data.shellyTelemetry !== undefined) setShellyTelemetry(data.shellyTelemetry);
+        if (data.activeProfile !== undefined) setActiveProfile(data.activeProfile);
+        if (typeof data.isLightOn === 'boolean') setIsLightOn(data.isLightOn);
+        if (Array.isArray(data.linkedRules)) setLinkedRules(data.linkedRules);
       } else if (!silent) {
         showStatus('error', data.error || 'No se pudo consultar el Aire Portátil en Tuya Cloud.');
       }
@@ -341,6 +385,7 @@ export default function TuyaAcPanel() {
     const timerMinutes = power
       ? Number(props.TimerOff || 0) || 0
       : Number(props.TimerOn || 0) || 0;
+    const thermostatMode = parsePresetThermostatMode(preset, props);
 
     setSceneModalMode(mode);
     setSceneForm({
@@ -348,6 +393,7 @@ export default function TuyaAcPanel() {
       name: mode === 'edit' ? preset.name || '' : `${preset.name || 'Escena'} (Copia)`,
       power,
       mode: parsedMode,
+      thermostatMode,
       tempSet: typeof props.temp_set === 'number' ? props.temp_set : 24,
       windspeed: parsedFan,
       windshakeH,
@@ -363,6 +409,10 @@ export default function TuyaAcPanel() {
       ...prev,
       power: true,
       mode: state.mode,
+      thermostatMode:
+        (state.mode === 'cold' && state.tempSet === 16) || (state.mode === 'hot' && state.tempSet === 31)
+          ? 'shelly_master'
+          : 'ac_internal',
       tempSet: state.tempSet,
       windspeed: state.windspeed,
       windshakeH: state.windshakeH ? 'on' : 'off',
@@ -386,6 +436,9 @@ export default function TuyaAcPanel() {
           id: sceneModalMode === 'edit' && sceneForm.id ? sceneForm.id : undefined,
           name: finalName,
           properties: props,
+          thermostatMode: sceneForm.power && (sceneForm.mode === 'cold' || sceneForm.mode === 'hot')
+            ? sceneForm.thermostatMode
+            : undefined,
         }),
       });
       const data = await res.json();
@@ -465,6 +518,33 @@ export default function TuyaAcPanel() {
   const activeLiveTimer = state?.power ? (state.timerOff || 0) : (state?.timerOn || 0);
   const modalPreviewProps = buildSceneProperties(sceneForm);
 
+  const shellyTemp =
+    typeof shellyTelemetry?.temperature_c === 'number' ? shellyTelemetry.temperature_c : null;
+  const shellyHum =
+    typeof shellyTelemetry?.humidity_percent === 'number' ? shellyTelemetry.humidity_percent : null;
+  const shellyVpd =
+    typeof shellyTelemetry?.vpd_leaf_kpa === 'number'
+      ? shellyTelemetry.vpd_leaf_kpa
+      : typeof shellyTelemetry?.vpd_kpa === 'number'
+      ? shellyTelemetry.vpd_kpa
+      : null;
+
+  const targetTempRange = activeProfile
+    ? isLightOn
+      ? `${activeProfile.day_temp_min}° – ${activeProfile.day_temp_max}°C`
+      : `${activeProfile.night_temp_min}° – ${activeProfile.night_temp_max}°C`
+    : '--';
+  const targetHumRange = activeProfile
+    ? isLightOn
+      ? `${activeProfile.day_humidity_min}% – ${activeProfile.day_humidity_max}%`
+      : `${activeProfile.night_humidity_min}% – ${activeProfile.night_humidity_max}%`
+    : '--';
+  const targetVpdRange = activeProfile
+    ? isLightOn
+      ? `${activeProfile.day_vpd_min} – ${activeProfile.day_vpd_max} kPa`
+      : `${activeProfile.night_vpd_min} – ${activeProfile.night_vpd_max} kPa`
+    : '--';
+
   return (
     <div className="space-y-6">
       {/* ALERTAS DE FALLA / TANQUE LLENO */}
@@ -538,12 +618,15 @@ export default function TuyaAcPanel() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {/* TEMPERATURA AMBIENTE DEL EQUIPO */}
-            <div className="bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2 flex items-center gap-2.5">
-              <Thermometer className="w-5 h-5 text-amber-400" />
+            {/* SENSOR INTERNO AC (SOLO REFERENCIA) */}
+            <div
+              className="bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2 flex items-center gap-2.5"
+              title="Sensor interno del propio Aire Portátil (solo referencia; las reglas automáticas usan el Shelly H&T)"
+            >
+              <Thermometer className="w-5 h-5 text-neutral-400" />
               <div>
-                <div className="text-[10px] uppercase tracking-wider text-neutral-500">Temp. Equipo</div>
-                <div className="text-lg font-bold text-white leading-tight">
+                <div className="text-[10px] uppercase tracking-wider text-neutral-500">Sensor Interno AC (Ref.)</div>
+                <div className="text-base font-bold text-neutral-200 leading-tight">
                   {state?.tempCurrent !== null && state?.tempCurrent !== undefined ? `${state.tempCurrent}°C` : '--'}
                 </div>
               </div>
@@ -553,7 +636,7 @@ export default function TuyaAcPanel() {
               onClick={() => fetchStatus(false)}
               disabled={sending}
               className="px-3 py-2.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-xl text-sm flex items-center gap-1.5 border border-neutral-700 transition-colors"
-              title="Actualizar estado desde Tuya Cloud"
+              title="Actualizar estado desde Tuya Cloud y Shelly H&T"
             >
               <RefreshCw className={`w-4 h-4 ${sending ? 'animate-spin' : ''}`} />
               Actualizar
@@ -577,6 +660,79 @@ export default function TuyaAcPanel() {
               {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Power className="w-4 h-4" />}
               {state?.power ? 'Apagar Aire' : 'Encender Aire'}
             </button>
+          </div>
+        </div>
+      </div>
+
+      {/* BANNER SENSOR MAESTRO SHELLY H&T GEN3 */}
+      <div className="bg-emerald-950/20 border border-emerald-800/50 rounded-xl p-4 shadow-lg">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-300">
+                <Target className="w-4 h-4 text-emerald-400" />
+                Sensor Maestro de Clima: Shelly H&amp;T Gen3 (Carpa)
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  isLightOn
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                }`}
+              >
+                {isLightOn ? <Sun className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
+                {isLightOn ? 'Fotoperiodo DÍA' : 'Fotoperiodo NOCHE'}
+              </span>
+              {activeProfile && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-neutral-900 border border-neutral-700 text-neutral-300">
+                  Consigna: {activeProfile.name}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-neutral-400">
+              Las reglas automáticas miden temperatura, humedad y VPD exclusivamente desde el{' '}
+              <strong className="text-emerald-300">Shelly H&amp;T</strong> del cultivo (no desde el sensor interno del aire).
+              {shellyTelemetry?.created_at && (
+                <span className="ml-1.5 text-neutral-500">
+                  • Última lectura: {new Date(shellyTelemetry.created_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })} hs
+                </span>
+              )}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 shrink-0">
+            <div className="bg-neutral-950/90 border border-neutral-800 rounded-lg px-3.5 py-2">
+              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-neutral-400">
+                <Thermometer className="w-3 h-3 text-orange-400" />
+                Temp Shelly
+              </div>
+              <div className="text-lg font-extrabold text-white leading-tight mt-0.5">
+                {shellyTemp !== null ? `${shellyTemp.toFixed(1)}°C` : '--'}
+              </div>
+              <div className="text-[10px] text-emerald-400 mt-0.5">Obj: {targetTempRange}</div>
+            </div>
+
+            <div className="bg-neutral-950/90 border border-neutral-800 rounded-lg px-3.5 py-2">
+              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-neutral-400">
+                <Droplets className="w-3 h-3 text-blue-400" />
+                Hum Shelly
+              </div>
+              <div className="text-lg font-extrabold text-white leading-tight mt-0.5">
+                {shellyHum !== null ? `${shellyHum.toFixed(1)}%` : '--'}
+              </div>
+              <div className="text-[10px] text-emerald-400 mt-0.5">Obj: {targetHumRange}</div>
+            </div>
+
+            <div className="bg-neutral-950/90 border border-neutral-800 rounded-lg px-3.5 py-2">
+              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-neutral-400">
+                <Activity className="w-3 h-3 text-emerald-400" />
+                VPD Foliar
+              </div>
+              <div className="text-lg font-extrabold text-emerald-300 leading-tight mt-0.5">
+                {shellyVpd !== null ? `${shellyVpd.toFixed(2)}` : '--'}
+              </div>
+              <div className="text-[10px] text-neutral-400 mt-0.5">{targetVpdRange}</div>
+            </div>
           </div>
         </div>
       </div>
@@ -631,12 +787,12 @@ export default function TuyaAcPanel() {
         <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-5 shadow-lg flex flex-col justify-between space-y-4">
           <div>
             <h3 className="text-sm font-bold uppercase tracking-wider text-neutral-300">
-              Temperatura Objetivo (16°C – 31°C)
+              Corte Interno del Aire (16°C – 31°C)
             </h3>
             <p className="text-xs text-neutral-500 mt-0.5">
               {state?.mode === 'wet' || state?.mode === 'wind'
                 ? 'En Deshumidificar o Ventilador el equipo trabaja sin termostato de °C.'
-                : 'Aplica al instante en modos Frío y Calor.'}
+                : 'Tip: usá 16°C en Frío o 31°C en Calor para que mande el Shelly H&T sin corte interno.'}
             </p>
           </div>
 
@@ -654,7 +810,7 @@ export default function TuyaAcPanel() {
               <div className="text-4xl font-extrabold text-white tracking-tight">
                 {state?.tempSet ?? '--'}°C
               </div>
-              <div className="text-[11px] text-neutral-500 mt-0.5">Seteo actual</div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">Seteo interno AC</div>
             </div>
 
             <button
@@ -668,12 +824,12 @@ export default function TuyaAcPanel() {
           </div>
 
           <div className="flex flex-wrap justify-center gap-2">
-            {QUICK_TEMPS.map(t => (
+            {[16, ...QUICK_TEMPS].map(t => (
               <button
                 key={t}
                 onClick={() => handleTempChange(t)}
                 disabled={tempControlsDisabled}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-40 ${
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-40 ${
                   state?.tempSet === t
                     ? 'bg-cyan-600/30 border-cyan-500 text-cyan-200'
                     : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
@@ -805,11 +961,11 @@ export default function TuyaAcPanel() {
           <div>
             <h3 className="text-lg font-bold text-white flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-cyan-400" />
-              Escenas Wi-Fi para Automatización Climática &amp; VPD
+              Escenas Wi-Fi Gobernadas por Shelly H&amp;T
             </h3>
             <p className="text-xs text-neutral-400 mt-1">
-              Configurá escenas con todos los parámetros (encendido/apagado, modo, temperatura, turbina, oscilación, sleep y timer) aunque el equipo esté apagado, y usalas en{' '}
-              <strong className="text-emerald-400">Automatización Climática &amp; VPD</strong>.
+              Creá escenas con potencia continua (Maestro Shelly H&amp;T) o termostato interno, y vinculalas en{' '}
+              <strong className="text-emerald-400">Automatización Climática &amp; VPD</strong> para que el Shelly H&amp;T encienda, cambie modo o apague según tus Consignas.
             </p>
           </div>
 
@@ -847,6 +1003,9 @@ export default function TuyaAcPanel() {
               const isOff = props.Power === false;
               const modeLabel =
                 MODE_OPTIONS.find(m => m.id === props.mode)?.label || (isOff ? 'Apagado' : 'Encendido');
+              const tMode = parsePresetThermostatMode(preset, props);
+              const isShellyMaster = !isOff && (props.mode === 'cold' || props.mode === 'hot') && tMode === 'shelly_master';
+              const rulesForPreset = linkedRules.filter(r => r.command_id === preset.id);
 
               return (
                 <div
@@ -871,11 +1030,26 @@ export default function TuyaAcPanel() {
                       <span className="text-[11px] px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-200 font-medium">
                         {modeLabel}
                       </span>
-                      {typeof props.temp_set === 'number' && !isOff && (
-                        <span className="text-[11px] px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-cyan-300 font-mono">
-                          {props.temp_set}°C
+
+                      {!isOff && (props.mode === 'cold' || props.mode === 'hot') && (
+                        isShellyMaster ? (
+                          <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-700/60 text-emerald-300 font-semibold flex items-center gap-1">
+                            <Target className="w-3 h-3" />
+                            Maestro Shelly H&amp;T (AC {props.temp_set}°C)
+                          </span>
+                        ) : typeof props.temp_set === 'number' ? (
+                          <span className="text-[11px] px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-cyan-300 font-mono">
+                            AC: {props.temp_set}°C
+                          </span>
+                        ) : null
+                      )}
+
+                      {!isOff && props.mode === 'wet' && (
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-800/50 text-emerald-300">
+                          Controlado por Humedad Shelly
                         </span>
                       )}
+
                       {props.windspeed && !isOff && (
                         <span className="text-[11px] px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-300">
                           Vel: {FAN_OPTIONS.find(f => f.id === props.windspeed)?.label || props.windspeed}
@@ -900,6 +1074,39 @@ export default function TuyaAcPanel() {
                         <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-800/50 text-emerald-300">
                           Encender en {formatTimerLabel(props.TimerOn)}
                         </span>
+                      )}
+                    </div>
+
+                    {/* REGLAS SHELLY H&T VINCULADAS */}
+                    <div className="mt-3 pt-2 border-t border-neutral-900">
+                      {rulesForPreset.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {rulesForPreset.map(rule => (
+                            <span
+                              key={rule.id}
+                              className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border ${
+                                rule.is_active
+                                  ? 'bg-emerald-950/40 border-emerald-800/50 text-emerald-300'
+                                  : 'bg-neutral-900 border-neutral-800 text-neutral-500'
+                              }`}
+                            >
+                              <Link2 className="w-2.5 h-2.5" />
+                              [P{rule.priority ?? 10}] {rule.name}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        onGoToAutomation && (
+                          <button
+                            type="button"
+                            onClick={onGoToAutomation}
+                            className="text-[11px] text-neutral-400 hover:text-emerald-300 flex items-center gap-1 transition-colors"
+                          >
+                            <Link2 className="w-3 h-3" />
+                            Sin regla Shelly H&amp;T asignada — Vincular ahora
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        )
                       )}
                     </div>
                   </div>
@@ -1072,71 +1279,123 @@ export default function TuyaAcPanel() {
                     </div>
                   </div>
 
-                  {/* TEMPERATURA OBJETIVO */}
+                  {/* CONTROL DE TEMPERATURA: MAESTRO SHELLY H&T vs TERMOSTATO INTERNO */}
                   <div className="bg-neutral-950/70 border border-neutral-800 rounded-xl p-4 space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="text-xs font-semibold uppercase tracking-wider text-neutral-300">
-                        3. Temperatura Objetivo (16°C – 31°C)
+                        3. Control de Temperatura
                       </label>
-                      <span className="text-xl font-extrabold text-cyan-300 font-mono">
-                        {sceneForm.mode === 'wet' || sceneForm.mode === 'wind' ? 'N/A' : `${sceneForm.tempSet}°C`}
-                      </span>
+                      {shellyTemp !== null && (
+                        <span className="text-[11px] text-emerald-300 font-mono">
+                          Shelly H&amp;T actual: {shellyTemp.toFixed(1)}°C / {shellyHum?.toFixed(0)}%
+                        </span>
+                      )}
                     </div>
 
                     {sceneForm.mode === 'wet' || sceneForm.mode === 'wind' ? (
-                      <p className="text-xs text-neutral-500">
-                        El modo {sceneForm.mode === 'wet' ? 'Deshumidificar' : 'Ventilador'} no usa termostato de temperatura.
+                      <p className="text-xs text-neutral-400">
+                        En <strong className="text-white">{sceneForm.mode === 'wet' ? 'Deshumidificar' : 'Ventilador'}</strong> el equipo opera sin termostato propio; el encendido/apagado lo gobiernan tus reglas del{' '}
+                        <strong className="text-emerald-300">Shelly H&amp;T</strong>.
                       </p>
                     ) : (
                       <>
-                        <div className="flex items-center gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           <button
                             type="button"
-                            onClick={() =>
-                              setSceneForm(prev => ({ ...prev, tempSet: Math.max(16, prev.tempSet - 1) }))
-                            }
-                            className="w-9 h-9 rounded-lg bg-neutral-900 border border-neutral-700 hover:bg-neutral-800 flex items-center justify-center text-white"
+                            onClick={() => setSceneForm({ ...sceneForm, thermostatMode: 'shelly_master' })}
+                            className={`p-3 rounded-xl border text-left transition-all space-y-1 ${
+                              sceneForm.thermostatMode === 'shelly_master'
+                                ? 'bg-emerald-950/60 border-emerald-500 text-emerald-100'
+                                : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
+                            }`}
                           >
-                            <Minus className="w-4 h-4" />
+                            <div className="text-xs font-bold flex items-center gap-1.5">
+                              <Target className="w-3.5 h-3.5 text-emerald-400" />
+                              Controlado por Shelly H&amp;T (Recomendado)
+                            </div>
+                            <p className="text-[11px] opacity-80 leading-snug">
+                              Fija el aire en {sceneForm.mode === 'cold' ? '16°C' : '31°C'} para que no corte antes de tiempo; el Shelly H&amp;T de la carpa decide cuándo parar según tus Consignas.
+                            </p>
                           </button>
-                          <input
-                            type="range"
-                            min={16}
-                            max={31}
-                            step={1}
-                            value={sceneForm.tempSet}
-                            onChange={e =>
-                              setSceneForm({ ...sceneForm, tempSet: parseInt(e.target.value, 10) })
-                            }
-                            className="flex-1 accent-cyan-500"
-                          />
+
                           <button
                             type="button"
-                            onClick={() =>
-                              setSceneForm(prev => ({ ...prev, tempSet: Math.min(31, prev.tempSet + 1) }))
-                            }
-                            className="w-9 h-9 rounded-lg bg-neutral-900 border border-neutral-700 hover:bg-neutral-800 flex items-center justify-center text-white"
+                            onClick={() => setSceneForm({ ...sceneForm, thermostatMode: 'ac_internal' })}
+                            className={`p-3 rounded-xl border text-left transition-all space-y-1 ${
+                              sceneForm.thermostatMode === 'ac_internal'
+                                ? 'bg-cyan-950/60 border-cyan-500 text-cyan-100'
+                                : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
+                            }`}
                           >
-                            <Plus className="w-4 h-4" />
+                            <div className="text-xs font-bold flex items-center gap-1.5">
+                              <Thermometer className="w-3.5 h-3.5 text-cyan-400" />
+                              Termostato Interno del Aire (16–31°C)
+                            </div>
+                            <p className="text-[11px] opacity-80 leading-snug">
+                              Elegís un límite fijo en el propio aire además de las reglas de la carpa.
+                            </p>
                           </button>
                         </div>
 
-                        <div className="flex flex-wrap gap-2">
-                          {MODAL_QUICK_TEMPS.map(t => (
-                            <button
-                              key={t}
-                              type="button"
-                              onClick={() => setSceneForm({ ...sceneForm, tempSet: t })}
-                              className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
-                                sceneForm.tempSet === t
-                                  ? 'bg-cyan-600/30 border-cyan-500 text-cyan-200'
-                                  : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
-                              }`}
-                            >
-                              {t}°C
-                            </button>
-                          ))}
-                        </div>
+                        {sceneForm.thermostatMode === 'ac_internal' && (
+                          <div className="pt-2 space-y-3 border-t border-neutral-800/80">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-neutral-400">Setpoint interno del aire:</span>
+                              <span className="text-xl font-extrabold text-cyan-300 font-mono">
+                                {sceneForm.tempSet}°C
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSceneForm(prev => ({ ...prev, tempSet: Math.max(16, prev.tempSet - 1) }))
+                                }
+                                className="w-9 h-9 rounded-lg bg-neutral-900 border border-neutral-700 hover:bg-neutral-800 flex items-center justify-center text-white"
+                              >
+                                <Minus className="w-4 h-4" />
+                              </button>
+                              <input
+                                type="range"
+                                min={16}
+                                max={31}
+                                step={1}
+                                value={sceneForm.tempSet}
+                                onChange={e =>
+                                  setSceneForm({ ...sceneForm, tempSet: parseInt(e.target.value, 10) })
+                                }
+                                className="flex-1 accent-cyan-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSceneForm(prev => ({ ...prev, tempSet: Math.min(31, prev.tempSet + 1) }))
+                                }
+                                className="w-9 h-9 rounded-lg bg-neutral-900 border border-neutral-700 hover:bg-neutral-800 flex items-center justify-center text-white"
+                              >
+                                <Plus className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="flex flex-wrap gap-2">
+                              {MODAL_QUICK_TEMPS.map(t => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  onClick={() => setSceneForm({ ...sceneForm, tempSet: t })}
+                                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                                    sceneForm.tempSet === t
+                                      ? 'bg-cyan-600/30 border-cyan-500 text-cyan-200'
+                                      : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
+                                  }`}
+                                >
+                                  {t}°C
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>

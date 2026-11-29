@@ -162,14 +162,39 @@ export async function GET() {
       );
     }
 
-    const [state, presets] = await Promise.all([getTuyaAcStatus(), fetchTuyaPresets()]);
+    const [state, presets, telemetryRes, profileRes, deviceLogsRes, rulesRes] = await Promise.all([
+      getTuyaAcStatus(),
+      fetchTuyaPresets(),
+      supabase.from('daily_telemetry').select('*').order('created_at', { ascending: false }).limit(1),
+      supabase.from('climate_profiles').select('*').eq('is_active', true).limit(1),
+      supabase
+        .from('device_logs')
+        .select('event, device_ip, created_at')
+        .eq('source', 'mqtt_logger')
+        .order('created_at', { ascending: false })
+        .limit(5),
+      supabase
+        .from('climate_automation_rules')
+        .select('id, name, command_id, is_active, priority, target_parameter, threshold_source, mode')
+        .order('priority', { ascending: true }),
+    ]);
+
     syncDigitalTwinFromTuyaState(state);
+
+    const latestLightLog = (deviceLogsRes.data || []).find(l => l.event === 'on' || l.event === 'off');
+    const isLightOn = latestLightLog ? latestLightLog.event === 'on' : true;
+    const presetIds = new Set(presets.map((p: any) => p.id));
+    const linkedRules = (rulesRes.data || []).filter((r: any) => r.command_id && presetIds.has(r.command_id));
 
     return NextResponse.json({
       success: true,
       configured: true,
       state,
       presets,
+      shellyTelemetry: telemetryRes.data?.[0] || null,
+      activeProfile: profileRes.data?.[0] || null,
+      isLightOn,
+      linkedRules,
     });
   } catch (error: any) {
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -234,6 +259,16 @@ export async function POST(req: Request) {
       if (props.TimerOn === 0) delete props.TimerOn;
       if (props.TimerOff === 0) delete props.TimerOff;
 
+      const thermostatMode: 'shelly_master' | 'ac_internal' | undefined =
+        body.thermostatMode === 'shelly_master' || body.thermostatMode === 'ac_internal'
+          ? body.thermostatMode
+          : undefined;
+
+      if (thermostatMode === 'shelly_master' && props.Power !== false) {
+        if (props.mode === 'cold') props.temp_set = 16;
+        else if (props.mode === 'hot') props.temp_set = 31;
+      }
+
       if (!name) {
         return NextResponse.json({ success: false, error: 'El nombre de la escena es obligatorio.' }, { status: 400 });
       }
@@ -265,6 +300,7 @@ export async function POST(req: Request) {
           order: resolvedOrder,
           ip: `tuya:${deviceId}`,
           powerEffect: props.Power === false ? 'off' : 'on',
+          ...(thermostatMode ? { thermostatMode } : {}),
         }),
       };
 

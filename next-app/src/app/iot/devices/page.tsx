@@ -168,7 +168,9 @@ export default function DevicesPage() {
       {/* CONTENIDO SEGÚN LA PESTAÑA ACTIVA */}
       {activeTab === 'climate' && <ClimateAutomationPanel />}
 
-      {activeTab === 'tuya_ac' && <TuyaAcPanel />}
+      {activeTab === 'tuya_ac' && (
+        <TuyaAcPanel onGoToAutomation={() => setActiveTab('climate')} />
+      )}
 
       {activeTab === 'broadlink' && <BroadlinkPanel />}
 
