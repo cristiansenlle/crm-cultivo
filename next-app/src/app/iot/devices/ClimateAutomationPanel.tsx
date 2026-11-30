@@ -462,6 +462,8 @@ export default function ClimateAutomationPanel() {
   const hasUnsavedProfileEdits = useRef(false);
   const hasUnsavedAutopilotEdits = useRef(false);
   const [autopilotState, setAutopilotState] = useState<AutopilotState>(DEFAULT_AUTOPILOT_STATE);
+  const [autopilotDirty, setAutopilotDirty] = useState(false);
+  const [togglingSlot, setTogglingSlot] = useState<AutopilotSlotKey | null>(null);
   const [savingAutopilot, setSavingAutopilot] = useState(false);
   const [rules, setRules] = useState<any[]>([]);
   const [commands, setCommands] = useState<any[]>([]);
@@ -487,8 +489,8 @@ export default function ClimateAutomationPanel() {
   const fetchData = async () => {
     try {
       const [res, stateRes] = await Promise.all([
-        fetch('/api/iot/climate-automation'),
-        fetch('/api/iot/mqtt_publish'),
+        fetch('/api/iot/climate-automation', { cache: 'no-store' }),
+        fetch('/api/iot/mqtt_publish', { cache: 'no-store' }),
       ]);
       const data = await res.json();
       if (data.success) {
@@ -742,6 +744,7 @@ export default function ClimateAutomationPanel() {
 
   const updateAutopilotSlot = (slotKey: AutopilotSlotKey, patch: Partial<AutopilotSlotConfig>) => {
     hasUnsavedAutopilotEdits.current = true;
+    setAutopilotDirty(true);
     setAutopilotState(prev => ({
       ...prev,
       slots: {
@@ -749,6 +752,80 @@ export default function ClimateAutomationPanel() {
         [slotKey]: { ...prev.slots[slotKey], ...patch },
       },
     }));
+  };
+
+  const handleToggleAutopilotSlot = async (slotKey: AutopilotSlotKey) => {
+    if (togglingSlot) return;
+    const prevEnabled = autopilotState.slots[slotKey].enabled;
+    const nextEnabled = !prevEnabled;
+    const slotLabels: Record<AutopilotSlotKey, string> = {
+      cool: 'Modo Frío (P1)',
+      heat: 'Modo Calor (P2)',
+      dry: 'Modo Deshumidificar (P3)',
+      off: 'Apagar Aire (P4)',
+    };
+
+    setTogglingSlot(slotKey);
+    setAutopilotState(prev => ({
+      ...prev,
+      slots: {
+        ...prev.slots,
+        [slotKey]: { ...prev.slots[slotKey], enabled: nextEnabled },
+      },
+    }));
+
+    try {
+      const matchedRule = rules.find(r => getRuleAutopilotSlot(r, commands) === slotKey);
+      if (matchedRule?.id) {
+        const res = await fetch('/api/iot/climate-automation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'toggle_rule', ruleId: matchedRule.id, isActive: nextEnabled }),
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'No se pudo actualizar el estado en la base de datos.');
+        setRules(prev =>
+          prev.map(r => (r.id === matchedRule.id ? { ...r, is_active: nextEnabled } : r))
+        );
+      } else {
+        const nextSlots = {
+          ...autopilotState.slots,
+          [slotKey]: { ...autopilotState.slots[slotKey], enabled: nextEnabled },
+        };
+        const res = await fetch('/api/iot/climate-automation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'sync_tuya_autopilot',
+            profileId: activeProfile?.id || null,
+            hysteresis: autopilotState.hysteresis,
+            cooldown_minutes: autopilotState.cooldown_minutes,
+            slots: nextSlots,
+          }),
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'No se pudo guardar el piloto automático.');
+        hasUnsavedAutopilotEdits.current = false;
+        setAutopilotDirty(false);
+      }
+
+      setStatusMsg(
+        `${slotLabels[slotKey]} ${nextEnabled ? 'activado' : 'pausado'} en el servidor.`
+      );
+      setTimeout(() => setStatusMsg(''), 3500);
+      await fetchData();
+    } catch (e: any) {
+      setAutopilotState(prev => ({
+        ...prev,
+        slots: {
+          ...prev.slots,
+          [slotKey]: { ...prev.slots[slotKey], enabled: prevEnabled },
+        },
+      }));
+      alert(e.message || 'Error al cambiar el estado de la consigna.');
+    } finally {
+      setTogglingSlot(null);
+    }
   };
 
   const handleSyncAutopilot = async () => {
@@ -768,6 +845,7 @@ export default function ClimateAutomationPanel() {
       const data = await res.json();
       if (data.success) {
         hasUnsavedAutopilotEdits.current = false;
+        setAutopilotDirty(false);
         setStatusMsg('Piloto automático 4-en-1 del Aire Portátil sincronizado con tus Consignas Shelly H&T.');
         setTimeout(() => setStatusMsg(''), 4500);
         fetchData();
@@ -1530,13 +1608,16 @@ export default function ClimateAutomationPanel() {
 
                     <button
                       type="button"
-                      onClick={() => updateAutopilotSlot(card.key, { enabled: !cfg.enabled })}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border shrink-0 transition-colors ${
+                      onClick={() => handleToggleAutopilotSlot(card.key)}
+                      disabled={togglingSlot === card.key}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border shrink-0 transition-colors inline-flex items-center gap-1.5 disabled:opacity-60 ${
                         cfg.enabled
-                          ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
-                          : 'bg-neutral-900 border-neutral-700 text-neutral-400'
+                          ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/60'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
                       }`}
+                      title="Activar o pausar inmediatamente en el servidor"
                     >
+                      {togglingSlot === card.key && <Loader2 className="w-3 h-3 animate-spin" />}
                       {cfg.enabled ? 'ACTIVO' : 'PAUSADO'}
                     </button>
                   </div>
@@ -1710,6 +1791,7 @@ export default function ClimateAutomationPanel() {
                   value={autopilotState.hysteresis}
                   onChange={e => {
                     hasUnsavedAutopilotEdits.current = true;
+                    setAutopilotDirty(true);
                     setAutopilotState(prev => ({ ...prev, hysteresis: parseFloat(e.target.value) || 0 }));
                   }}
                   className="w-20 bg-neutral-950 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
@@ -1725,6 +1807,7 @@ export default function ClimateAutomationPanel() {
                   value={autopilotState.cooldown_minutes}
                   onChange={e => {
                     hasUnsavedAutopilotEdits.current = true;
+                    setAutopilotDirty(true);
                     setAutopilotState(prev => ({
                       ...prev,
                       cooldown_minutes: Math.max(1, parseInt(e.target.value || '10', 10) || 10),
@@ -1735,15 +1818,22 @@ export default function ClimateAutomationPanel() {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleSyncAutopilot}
-              disabled={savingAutopilot}
-              className="px-5 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-lg flex items-center justify-center gap-2"
-            >
-              {savingAutopilot ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-              {savingAutopilot ? 'Sincronizando...' : 'Guardar Piloto Automático del Aire Portátil'}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {autopilotDirty && (
+                <span className="text-xs px-2.5 py-1 rounded-full bg-amber-950/60 border border-amber-600/50 text-amber-300 font-medium">
+                  Cambios de parámetros sin guardar
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleSyncAutopilot}
+                disabled={savingAutopilot}
+                className="px-5 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-lg flex items-center justify-center gap-2"
+              >
+                {savingAutopilot ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                {savingAutopilot ? 'Sincronizando...' : 'Guardar Piloto Automático del Aire Portátil'}
+              </button>
+            </div>
           </div>
         </div>
       )}
