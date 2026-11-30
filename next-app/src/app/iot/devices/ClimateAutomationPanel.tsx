@@ -29,8 +29,16 @@ import {
   MoveHorizontal,
   Target,
   Wifi,
+  AlertTriangle,
+  Pause,
+  Play,
+  Hand,
+  ChevronDown,
+  ChevronUp,
+  SlidersHorizontal,
 } from 'lucide-react';
 import TuyaAcPanel from './TuyaAcPanel';
+import type { AutopilotControlStore } from '@/lib/iot/autopilotControl';
 import {
   parseCommandMeta,
   EquipmentRuntimeState,
@@ -462,9 +470,35 @@ export default function ClimateAutomationPanel() {
   const hasUnsavedProfileEdits = useRef(false);
   const hasUnsavedAutopilotEdits = useRef(false);
   const [autopilotState, setAutopilotState] = useState<AutopilotState>(DEFAULT_AUTOPILOT_STATE);
+  const autopilotStateRef = useRef<AutopilotState>(DEFAULT_AUTOPILOT_STATE);
+  autopilotStateRef.current = autopilotState;
+  const activeProfileRef = useRef<any>(null);
+  activeProfileRef.current = activeProfile;
+  const autopilotAutoSaveTimer = useRef<NodeJS.Timeout | null>(null);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'pending' | 'saving' | 'saved'>('idle');
   const [autopilotDirty, setAutopilotDirty] = useState(false);
   const [togglingSlot, setTogglingSlot] = useState<AutopilotSlotKey | null>(null);
   const [savingAutopilot, setSavingAutopilot] = useState(false);
+  const [autopilotControl, setAutopilotControl] = useState<AutopilotControlStore>({
+    masterMode: 'auto',
+    pauseUntil: null,
+    pauseReason: null,
+    manualOverrideMinutes: 30,
+    nightQuietMode: false,
+    staleSensorTimeoutMin: 40,
+    lastDecision: null,
+    updatedAt: '',
+  });
+  const [savingControl, setSavingControl] = useState(false);
+  const [expandedSlots, setExpandedSlots] = useState<Record<AutopilotSlotKey, boolean>>({
+    cool: false,
+    heat: false,
+    dry: false,
+    off: false,
+  });
+  const [showAdvancedRules, setShowAdvancedRules] = useState(false);
+  const advancedInitDone = useRef(false);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [rules, setRules] = useState<any[]>([]);
   const [commands, setCommands] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
@@ -506,11 +540,21 @@ export default function ClimateAutomationPanel() {
         if (!hasUnsavedAutopilotEdits.current) {
           setAutopilotState(hydrateAutopilotFromServer(fetchedRules, fetchedCmds).state);
         }
+        if (data.autopilotControl) {
+          setAutopilotControl(data.autopilotControl);
+        }
+        if (!advancedInitDone.current) {
+          advancedInitDone.current = true;
+          const { managedRuleIds: mIds } = hydrateAutopilotFromServer(fetchedRules, fetchedCmds);
+          const hasActiveAdv = fetchedRules.some((r: any) => !mIds.has(r.id) && r.is_active);
+          setShowAdvancedRules(hasActiveAdv);
+        }
         setLogs(data.logs || []);
         setLatestTelemetry(data.latestTelemetry || null);
         if (typeof data.isLightOn === 'boolean') {
           setIsLightOn(data.isLightOn);
         }
+        setNowTickMs(Date.now());
       }
       const stateData = await stateRes.json();
       if (stateData.success) {
@@ -742,6 +786,76 @@ export default function ClimateAutomationPanel() {
     setIsRuleModalOpen(true);
   };
 
+  const handleSetAutopilotControl = async (payload: Record<string, any>, toastText?: string) => {
+    setSavingControl(true);
+    try {
+      const res = await fetch('/api/iot/climate-automation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set_autopilot_control', ...payload }),
+      });
+      const data = await res.json();
+      if (data.success && data.autopilotControl) {
+        setAutopilotControl(data.autopilotControl);
+        setNowTickMs(Date.now());
+        if (toastText) {
+          setStatusMsg(toastText);
+          setTimeout(() => setStatusMsg(''), 3500);
+        }
+      } else {
+        alert(data.error || 'Error actualizando control maestro.');
+      }
+    } catch (e: any) {
+      alert(e.message || 'Error de red en control maestro.');
+    } finally {
+      setSavingControl(false);
+    }
+  };
+
+  const scheduleAutopilotAutoSave = () => {
+    if (autopilotAutoSaveTimer.current) {
+      clearTimeout(autopilotAutoSaveTimer.current);
+    }
+    setAutoSaveStatus('pending');
+    autopilotAutoSaveTimer.current = setTimeout(async () => {
+      autopilotAutoSaveTimer.current = null;
+      const snapshot = autopilotStateRef.current;
+      const profId = activeProfileRef.current?.id || null;
+      setAutoSaveStatus('saving');
+      try {
+        const res = await fetch('/api/iot/climate-automation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'sync_tuya_autopilot',
+            profileId: profId,
+            hysteresis: snapshot.hysteresis,
+            cooldown_minutes: snapshot.cooldown_minutes,
+            slots: snapshot.slots,
+          }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          hasUnsavedAutopilotEdits.current = false;
+          setAutopilotDirty(false);
+          setAutoSaveStatus('saved');
+          setTimeout(() => setAutoSaveStatus(prev => (prev === 'saved' ? 'idle' : prev)), 2500);
+          fetchData();
+        } else {
+          setAutoSaveStatus('idle');
+        }
+      } catch {
+        setAutoSaveStatus('idle');
+      }
+    }, 900);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (autopilotAutoSaveTimer.current) clearTimeout(autopilotAutoSaveTimer.current);
+    };
+  }, []);
+
   const updateAutopilotSlot = (slotKey: AutopilotSlotKey, patch: Partial<AutopilotSlotConfig>) => {
     hasUnsavedAutopilotEdits.current = true;
     setAutopilotDirty(true);
@@ -752,10 +866,15 @@ export default function ClimateAutomationPanel() {
         [slotKey]: { ...prev.slots[slotKey], ...patch },
       },
     }));
+    scheduleAutopilotAutoSave();
   };
 
   const handleToggleAutopilotSlot = async (slotKey: AutopilotSlotKey) => {
     if (togglingSlot) return;
+    if (autopilotAutoSaveTimer.current) {
+      clearTimeout(autopilotAutoSaveTimer.current);
+      autopilotAutoSaveTimer.current = null;
+    }
     const prevEnabled = autopilotState.slots[slotKey].enabled;
     const nextEnabled = !prevEnabled;
     const slotLabels: Record<AutopilotSlotKey, string> = {
@@ -829,7 +948,12 @@ export default function ClimateAutomationPanel() {
   };
 
   const handleSyncAutopilot = async () => {
+    if (autopilotAutoSaveTimer.current) {
+      clearTimeout(autopilotAutoSaveTimer.current);
+      autopilotAutoSaveTimer.current = null;
+    }
     setSavingAutopilot(true);
+    setAutoSaveStatus('saving');
     try {
       const res = await fetch('/api/iot/climate-automation', {
         method: 'POST',
@@ -846,13 +970,17 @@ export default function ClimateAutomationPanel() {
       if (data.success) {
         hasUnsavedAutopilotEdits.current = false;
         setAutopilotDirty(false);
+        setAutoSaveStatus('saved');
+        setTimeout(() => setAutoSaveStatus(prev => (prev === 'saved' ? 'idle' : prev)), 2500);
         setStatusMsg('Piloto automático 4-en-1 del Aire Portátil sincronizado con tus Consignas Shelly H&T.');
         setTimeout(() => setStatusMsg(''), 4500);
         fetchData();
       } else {
+        setAutoSaveStatus('idle');
         alert(data.error || 'Error guardando piloto automático.');
       }
     } catch (e: any) {
+      setAutoSaveStatus('idle');
       alert(e.message || 'Error de red guardando piloto automático.');
     } finally {
       setSavingAutopilot(false);
@@ -1187,6 +1315,287 @@ export default function ClimateAutomationPanel() {
         </div>
       </div>
 
+      {/* BARRA MAESTRA DEL PILOTO + MONITOR DE DECISIÓN EN VIVO */}
+      {(() => {
+        const pauseUntilMs = autopilotControl.pauseUntil
+          ? new Date(autopilotControl.pauseUntil).getTime()
+          : 0;
+        const isPausedActive = autopilotControl.masterMode === 'paused' && pauseUntilMs > nowTickMs;
+        const remainingPauseMin = isPausedActive
+          ? Math.max(1, Math.ceil((pauseUntilMs - nowTickMs) / 60000))
+          : 0;
+        const dec = autopilotControl.lastDecision;
+        const needSafetyP4Alert =
+          !autopilotState.slots.off.enabled &&
+          ((autopilotState.slots.cool.enabled && autopilotState.slots.cool.thermostatMode === 'shelly_master') ||
+            (autopilotState.slots.heat.enabled && autopilotState.slots.heat.thermostatMode === 'shelly_master'));
+
+        const decColorClass =
+          dec?.status === 'offline' || dec?.status === 'safety_cutoff' || dec?.status === 'water_full'
+            ? 'bg-red-950/50 border-red-700/60 text-red-200'
+            : dec?.status === 'cooldown' || dec?.status === 'paused' || dec?.status === 'manual'
+            ? 'bg-amber-950/40 border-amber-700/50 text-amber-200'
+            : dec?.status === 'active'
+            ? 'bg-cyan-950/40 border-cyan-700/50 text-cyan-200'
+            : dec?.status === 'in_range'
+            ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200'
+            : 'bg-neutral-950/70 border-neutral-800 text-neutral-300';
+
+        return (
+          <div className="space-y-3">
+            <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 shadow-xl space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-neutral-400 mr-1">
+                    Modo del Piloto:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingControl}
+                    onClick={() =>
+                      handleSetAutopilotControl(
+                        { masterMode: 'auto' },
+                        'Piloto automático en modo AUTOMÁTICO.'
+                      )
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition-all ${
+                      autopilotControl.masterMode === 'auto' && !isPausedActive
+                        ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200 shadow-sm'
+                        : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Automático
+                  </button>
+
+                  {([30, 60, 120] as const).map(mins => (
+                    <button
+                      key={mins}
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        handleSetAutopilotControl(
+                          { masterMode: 'paused', pauseMinutes: mins },
+                          `Piloto automático pausado por ${mins < 60 ? `${mins} min` : `${mins / 60}h`}.`
+                        )
+                      }
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1 transition-all ${
+                        isPausedActive && remainingPauseMin <= mins && remainingPauseMin > (mins === 30 ? 0 : mins === 60 ? 30 : 60)
+                          ? 'bg-amber-600/25 border-amber-500 text-amber-200'
+                          : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      <Pause className="w-3 h-3" />
+                      {mins < 60 ? `${mins}m` : `${mins / 60}h`}
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    disabled={savingControl}
+                    onClick={() =>
+                      handleSetAutopilotControl(
+                        { masterMode: 'manual' },
+                        'Piloto automático en modo MANUAL (solo control directo).'
+                      )
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition-all ${
+                      autopilotControl.masterMode === 'manual'
+                        ? 'bg-red-600/25 border-red-500 text-red-200'
+                        : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <Hand className="w-3.5 h-3.5" />
+                    Manual
+                  </button>
+                </div>
+
+                {(isPausedActive || autopilotControl.masterMode === 'manual') && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-amber-300 bg-amber-950/60 border border-amber-700/50 px-2.5 py-1 rounded-full">
+                      {autopilotControl.masterMode === 'manual'
+                        ? 'Manual Permanente'
+                        : autopilotControl.pauseReason === 'manual_override'
+                        ? `✋ Override manual: retoma en ${remainingPauseMin} min`
+                        : `⏸️ En pausa: retoma en ${remainingPauseMin} min`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        handleSetAutopilotControl(
+                          { masterMode: 'auto' },
+                          'Piloto automático retomado ahora.'
+                        )
+                      }
+                      className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                    >
+                      Retomar Auto ahora
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* MONITOR DE DECISIÓN DEL MOTOR EN VIVO */}
+              <div className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${decColorClass}`}>
+                <div className="min-w-0">
+                  <div className="font-bold flex items-center gap-2">
+                    <Bot className="w-4 h-4 shrink-0" />
+                    <span className="truncate">
+                      {dec?.headline || 'Motor en espera de nueva lectura del Shelly H&T'}
+                    </span>
+                  </div>
+                  {dec?.detail && <div className="text-[11px] opacity-85 mt-0.5 ml-6">{dec.detail}</div>}
+                </div>
+                <div className="flex items-center gap-2 text-[11px] opacity-80 shrink-0 ml-6 sm:ml-0">
+                  {dec?.deviceOnline === false && (
+                    <span className="px-2 py-0.5 rounded bg-red-900/70 text-red-200 font-bold">AC Offline</span>
+                  )}
+                  {dec?.evaluatedAt && <span>{formatRelativeTimeAr(dec.evaluatedAt)}</span>}
+                </div>
+              </div>
+            </div>
+
+            {needSafetyP4Alert && (
+              <div className="bg-amber-950/50 border border-amber-600/60 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-200 text-xs shadow-lg">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-amber-300">
+                      Advertencia de Seguridad: P4 Apagar está PAUSADO
+                    </div>
+                    <p className="opacity-90 mt-0.5">
+                      Tenés Frío o Calor en modo Maestro Shelly H&amp;T (16°C / 31°C). Sin P4 activo, el aire no cortará automáticamente al volver a Consigna.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleToggleAutopilotSlot('off')}
+                  disabled={togglingSlot === 'off'}
+                  className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shrink-0"
+                >
+                  Activar P4 Apagar ahora
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* SEMÁFORO VISUAL DE RANGOS (FOTOPERIODO VIGENTE) */}
+      {activeProfile && (
+        <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 shadow-lg space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-neutral-300 flex items-center gap-2">
+              {isLightOn ? (
+                <Sun className="w-4 h-4 text-amber-400" />
+              ) : (
+                <Moon className="w-4 h-4 text-indigo-400" />
+              )}
+              Termómetro Visual Shelly H&amp;T vs Consigna Vigente ({isLightOn ? '☀️ DÍA' : '🌙 NOCHE'})
+            </span>
+            <span className="text-[11px] text-neutral-500">
+              {activeProfile.name} • La zona verde marca el objetivo actual
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {(
+              [
+                {
+                  label: 'Temperatura',
+                  unit: '°C',
+                  value: typeof latestTelemetry?.temperature_c === 'number' ? latestTelemetry.temperature_c : null,
+                  min: Number(isLightOn ? activeProfile.day_temp_min : activeProfile.night_temp_min),
+                  max: Number(isLightOn ? activeProfile.day_temp_max : activeProfile.night_temp_max),
+                  spanMin: 12,
+                  spanMax: 34,
+                  decimals: 1,
+                },
+                {
+                  label: 'Humedad',
+                  unit: '%',
+                  value: typeof latestTelemetry?.humidity_percent === 'number' ? latestTelemetry.humidity_percent : null,
+                  min: Number(isLightOn ? activeProfile.day_humidity_min : activeProfile.night_humidity_min),
+                  max: Number(isLightOn ? activeProfile.day_humidity_max : activeProfile.night_humidity_max),
+                  spanMin: 25,
+                  spanMax: 85,
+                  decimals: 0,
+                },
+                {
+                  label: 'VPD Foliar',
+                  unit: ' kPa',
+                  value: typeof latestTelemetry?.vpd_leaf_kpa === 'number' ? latestTelemetry.vpd_leaf_kpa : null,
+                  min: Number(isLightOn ? activeProfile.day_vpd_min : activeProfile.night_vpd_min),
+                  max: Number(isLightOn ? activeProfile.day_vpd_max : activeProfile.night_vpd_max),
+                  spanMin: 0.4,
+                  spanMax: 2.2,
+                  decimals: 2,
+                },
+              ] as const
+            ).map(bar => {
+              const sMin = Math.min(bar.spanMin, bar.min - (bar.max - bar.min) * 0.5, bar.value ?? bar.min);
+              const sMax = Math.max(bar.spanMax, bar.max + (bar.max - bar.min) * 0.5, bar.value ?? bar.max);
+              const total = Math.max(0.01, sMax - sMin);
+              const leftPct = Math.max(0, Math.min(100, ((bar.min - sMin) / total) * 100));
+              const widthPct = Math.max(4, Math.min(100 - leftPct, ((bar.max - bar.min) / total) * 100));
+              const markerPct = bar.value !== null ? Math.max(1, Math.min(99, ((bar.value - sMin) / total) * 100)) : null;
+              const inRange = bar.value !== null && bar.value >= bar.min && bar.value <= bar.max;
+              const diffText =
+                bar.value === null
+                  ? 'Sin lectura'
+                  : inRange
+                  ? '✓ En rango'
+                  : bar.value > bar.max
+                  ? `+${(bar.value - bar.max).toFixed(bar.decimals)}${bar.unit} sobre Máx`
+                  : `-${(bar.min - bar.value).toFixed(bar.decimals)}${bar.unit} bajo Mín`;
+
+              return (
+                <div key={bar.label} className="bg-neutral-950/70 border border-neutral-800 rounded-lg p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-neutral-300">{bar.label}</span>
+                    <span
+                      className={`font-semibold text-[11px] px-2 py-0.5 rounded-full ${
+                        bar.value === null
+                          ? 'bg-neutral-800 text-neutral-400'
+                          : inRange
+                          ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/50'
+                          : 'bg-amber-950/70 text-amber-300 border border-amber-700/50'
+                      }`}
+                    >
+                      {diffText}
+                    </span>
+                  </div>
+                  <div className="relative h-3 rounded-full bg-neutral-900 border border-neutral-800 overflow-visible">
+                    <div
+                      className="absolute top-0 bottom-0 rounded-full bg-emerald-500/35 border border-emerald-500/60"
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    />
+                    {markerPct !== null && (
+                      <div
+                        className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full border-2 border-neutral-950 shadow ${
+                          inRange ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                        style={{ left: `${markerPct}%` }}
+                        title={`${bar.value?.toFixed(bar.decimals)}${bar.unit}`}
+                      />
+                    )}
+                  </div>
+                  <div className="flex justify-between text-[10px] font-mono text-neutral-500">
+                    <span>Mín: {bar.min}{bar.unit}</span>
+                    <span className="text-white font-bold">
+                      Actual: {bar.value !== null ? `${bar.value.toFixed(bar.decimals)}${bar.unit}` : '--'}
+                    </span>
+                    <span>Máx: {bar.max}{bar.unit}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* CONTROL EN VIVO: AIRE PORTÁTIL WI-FI (TUYA / SMARTLIFE) */}
       <TuyaAcPanel onStateChanged={fetchData} />
 
@@ -1362,10 +1771,23 @@ export default function ClimateAutomationPanel() {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
             {/* PERFIL DÍA */}
-            <div className="bg-neutral-950/60 border border-amber-900/30 rounded-xl p-5">
-              <div className="flex items-center gap-2 mb-4 text-amber-400 border-b border-neutral-800/80 pb-2">
-                <Sun className="w-5 h-5" />
-                <h4 className="font-bold text-base">FOTOPERIODO DÍA (Luces ON)</h4>
+            <div
+              className={`bg-neutral-950/60 rounded-xl p-5 border transition-all ${
+                isLightOn
+                  ? 'border-amber-500/70 ring-1 ring-amber-500/30'
+                  : 'border-amber-900/20 opacity-75'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-4 text-amber-400 border-b border-neutral-800/80 pb-2">
+                <div className="flex items-center gap-2">
+                  <Sun className="w-5 h-5" />
+                  <h4 className="font-bold text-base">FOTOPERIODO DÍA (Luces ON)</h4>
+                </div>
+                {isLightOn && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                    ACTIVO AHORA
+                  </span>
+                )}
               </div>
               <div className="space-y-4">
                 <div>
@@ -1437,10 +1859,23 @@ export default function ClimateAutomationPanel() {
             </div>
 
             {/* PERFIL NOCHE */}
-            <div className="bg-neutral-950/60 border border-indigo-900/30 rounded-xl p-5">
-              <div className="flex items-center gap-2 mb-4 text-indigo-400 border-b border-neutral-800/80 pb-2">
-                <Moon className="w-5 h-5" />
-                <h4 className="font-bold text-base">FOTOPERIODO NOCHE (Luces OFF)</h4>
+            <div
+              className={`bg-neutral-950/60 rounded-xl p-5 border transition-all ${
+                !isLightOn
+                  ? 'border-indigo-500/70 ring-1 ring-indigo-500/30'
+                  : 'border-indigo-900/20 opacity-75'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-4 text-indigo-400 border-b border-neutral-800/80 pb-2">
+                <div className="flex items-center gap-2">
+                  <Moon className="w-5 h-5" />
+                  <h4 className="font-bold text-base">FOTOPERIODO NOCHE (Luces OFF)</h4>
+                </div>
+                {!isLightOn && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
+                    ACTIVO AHORA
+                  </span>
+                )}
               </div>
               <div className="space-y-4">
                 <div>
@@ -1515,357 +1950,559 @@ export default function ClimateAutomationPanel() {
       )}
 
       {/* PILOTO AUTOMÁTICO 4-EN-1 DEL AIRE PORTÁTIL (GOBERNADO POR CONSIGNAS SHELLY H&T) */}
-      {activeProfile && (
-        <div className="bg-neutral-900 border border-cyan-900/40 rounded-xl p-6 shadow-xl space-y-5">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
-            <div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h3 className="text-xl font-bold text-white flex items-center gap-2">
-                  <Wifi className="w-5 h-5 text-cyan-400" />
-                  Piloto Automático 4-en-1: Aire Portátil (Shelly H&amp;T → Tuya Wi-Fi)
-                </h3>
-                {managedRuleIds.size > 0 ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-700/50">
-                    🟢 Sincronizado con Consignas ({autopilotActiveCount}/4 modos activos)
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-700/50">
-                    Pendiente de activar — Guardá para vincular al Shelly H&amp;T
-                  </span>
-                )}
+      {activeProfile && (() => {
+        const h = Math.max(0, Number(autopilotState.hysteresis) || 0);
+        const calcEffRange = (tMin: number, tMax: number, hMin: number, hMax: number) => {
+          const effT = Math.min(h, Math.max(0, (tMax - tMin) * 0.45));
+          const effH = Math.min(Math.max(2, h * 2), Math.max(0, (hMax - hMin) * 0.45));
+          return {
+            tLow: Number((tMin + effT).toFixed(1)),
+            tHigh: Number((tMax - effT).toFixed(1)),
+            hHigh: Number((hMax - effH).toFixed(0)),
+          };
+        };
+        const dayOff = calcEffRange(
+          Number(activeProfile.day_temp_min),
+          Number(activeProfile.day_temp_max),
+          Number(activeProfile.day_humidity_min),
+          Number(activeProfile.day_humidity_max)
+        );
+        const nightOff = calcEffRange(
+          Number(activeProfile.night_temp_min),
+          Number(activeProfile.night_temp_max),
+          Number(activeProfile.night_humidity_min),
+          Number(activeProfile.night_humidity_max)
+        );
+        const fanLabelMap: Record<string, string> = { low: 'Baja', med: 'Media', high: 'Alta', keep: 'Sin cambio' };
+
+        return (
+          <div className="bg-neutral-900 border border-cyan-900/40 rounded-xl p-6 shadow-xl space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h3 className="text-xl font-bold text-white flex items-center gap-2">
+                    <Wifi className="w-5 h-5 text-cyan-400" />
+                    Piloto Automático 4-en-1: Aire Portátil (Shelly H&amp;T → Tuya Wi-Fi)
+                  </h3>
+                  {managedRuleIds.size > 0 ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-700/50">
+                      🟢 Sincronizado con Consignas ({autopilotActiveCount}/4 modos activos)
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-950/60 text-amber-300 border border-amber-700/50">
+                      Pendiente de activar — Guardá para vincular al Shelly H&amp;T
+                    </span>
+                  )}
+                  {autoSaveStatus === 'pending' && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-950/50 text-amber-300 border border-amber-700/40">
+                      Guardando cambios...
+                    </span>
+                  )}
+                  {autoSaveStatus === 'saving' && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-cyan-950/60 text-cyan-300 border border-cyan-700/40 inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Auto-guardando...
+                    </span>
+                  )}
+                  {autoSaveStatus === 'saved' && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-300 border border-emerald-700/40">
+                      ✓ Guardado automático
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm text-neutral-400 mt-1">
+                  Cada lectura del <strong className="text-emerald-300">Shelly H&amp;T</strong> evalúa en orden (<strong className="text-cyan-300">P1 Frío → P2 Calor → P3 Deshum → P4 Apagar</strong>). Podés pausar o editar cualquier parámetro con guardado automático.
+                </p>
               </div>
-              <p className="text-sm text-neutral-400 mt-1">
-                Cada lectura de Temperatura y Humedad del <strong className="text-emerald-300">Shelly H&amp;T</strong> se compara contra tus Consignas arriba para elegir por prioridad (<strong className="text-cyan-300">P1 Frío → P2 Calor → P3 Deshumidificar → P4 Apagar</strong>) con todas las opciones del aire en un solo lugar.
-              </p>
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {(
-              [
-                {
-                  key: 'cool' as AutopilotSlotKey,
-                  prio: 'P1',
-                  title: 'Modo Frío (Sobre Máx. Consigna)',
-                  icon: Snowflake,
-                  borderClass: 'border-cyan-900/50',
-                  accentText: 'text-cyan-300',
-                  triggerPreview: `☀️ Temp > ${activeProfile.day_temp_max}°C  |  🌙 Temp > ${activeProfile.night_temp_max}°C`,
-                },
-                {
-                  key: 'heat' as AutopilotSlotKey,
-                  prio: 'P2',
-                  title: 'Modo Calor (Bajo Mín. Consigna)',
-                  icon: Flame,
-                  borderClass: 'border-orange-900/50',
-                  accentText: 'text-orange-300',
-                  triggerPreview: `☀️ Temp < ${activeProfile.day_temp_min}°C  |  🌙 Temp < ${activeProfile.night_temp_min}°C`,
-                },
-                {
-                  key: 'dry' as AutopilotSlotKey,
-                  prio: 'P3',
-                  title: 'Modo Deshumidificar (Hum Alta sin Frío)',
-                  icon: Droplets,
-                  borderClass: 'border-blue-900/50',
-                  accentText: 'text-blue-300',
-                  triggerPreview: `☀️ Hum > ${activeProfile.day_humidity_max}% y T >= ${activeProfile.day_temp_min}°C  |  🌙 Hum > ${activeProfile.night_humidity_max}% y T >= ${activeProfile.night_temp_min}°C`,
-                },
-                {
-                  key: 'off' as AutopilotSlotKey,
-                  prio: 'P4',
-                  title: 'Apagar Aire (Al Volver a Rango Consigna)',
-                  icon: Power,
-                  borderClass: 'border-red-900/40',
-                  accentText: 'text-red-300',
-                  triggerPreview: `☀️ ${activeProfile.day_temp_min}–${activeProfile.day_temp_max}°C y H <= ${activeProfile.day_humidity_max}% (con margen histéresis)`,
-                },
-              ] as const
-            ).map(card => {
-              const Icon = card.icon;
-              const cfg = autopilotState.slots[card.key];
-              const isTempMode = card.key === 'cool' || card.key === 'heat';
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {(
+                [
+                  {
+                    key: 'cool' as AutopilotSlotKey,
+                    prio: 'P1',
+                    title: 'Modo Frío (Sobre Máx. Consigna)',
+                    icon: Snowflake,
+                    borderClass: 'border-cyan-900/50',
+                    accentText: 'text-cyan-300',
+                    dayLine: `☀️ Día: Temp > ${activeProfile.day_temp_max}°C`,
+                    nightLine: `🌙 Noche: Temp > ${activeProfile.night_temp_max}°C`,
+                  },
+                  {
+                    key: 'heat' as AutopilotSlotKey,
+                    prio: 'P2',
+                    title: 'Modo Calor (Bajo Mín. Consigna)',
+                    icon: Flame,
+                    borderClass: 'border-orange-900/50',
+                    accentText: 'text-orange-300',
+                    dayLine: `☀️ Día: Temp < ${activeProfile.day_temp_min}°C`,
+                    nightLine: `🌙 Noche: Temp < ${activeProfile.night_temp_min}°C`,
+                  },
+                  {
+                    key: 'dry' as AutopilotSlotKey,
+                    prio: 'P3',
+                    title: 'Modo Deshumidificar (Hum Alta sin Frío)',
+                    icon: Droplets,
+                    borderClass: 'border-blue-900/50',
+                    accentText: 'text-blue-300',
+                    dayLine: `☀️ Día: Hum > ${activeProfile.day_humidity_max}% y T >= ${activeProfile.day_temp_min}°C`,
+                    nightLine: `🌙 Noche: Hum > ${activeProfile.night_humidity_max}% y T >= ${activeProfile.night_temp_min}°C`,
+                  },
+                  {
+                    key: 'off' as AutopilotSlotKey,
+                    prio: 'P4',
+                    title: 'Apagar Aire (Al Volver a Rango Consigna)',
+                    icon: Power,
+                    borderClass: 'border-red-900/40',
+                    accentText: 'text-red-300',
+                    dayLine: `☀️ Día: ${dayOff.tLow}–${dayOff.tHigh}°C${autopilotState.slots.dry.enabled ? ` y Hum <= ${dayOff.hHigh}%` : ''}`,
+                    nightLine: `🌙 Noche: ${nightOff.tLow}–${nightOff.tHigh}°C${autopilotState.slots.dry.enabled ? ` y Hum <= ${nightOff.hHigh}%` : ''}`,
+                  },
+                ] as const
+              ).map(card => {
+                const Icon = card.icon;
+                const cfg = autopilotState.slots[card.key];
+                const isTempMode = card.key === 'cool' || card.key === 'heat';
+                const isExpanded = expandedSlots[card.key];
 
-              return (
-                <div
-                  key={card.key}
-                  className={`bg-neutral-950/75 border ${card.borderClass} rounded-xl p-4 space-y-3 ${
-                    !cfg.enabled ? 'opacity-60' : ''
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 text-xs font-mono font-bold text-white">
-                          {card.prio}
-                        </span>
-                        <Icon className={`w-4 h-4 ${card.accentText}`} />
-                        <h4 className="font-bold text-sm text-white">{card.title}</h4>
+                return (
+                  <div
+                    key={card.key}
+                    className={`bg-neutral-950/75 border ${card.borderClass} rounded-xl p-4 space-y-3 transition-all ${
+                      !cfg.enabled ? 'opacity-65' : ''
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 text-xs font-mono font-bold text-white">
+                            {card.prio}
+                          </span>
+                          <Icon className={`w-4 h-4 shrink-0 ${card.accentText}`} />
+                          <h4 className="font-bold text-sm text-white truncate">{card.title}</h4>
+                        </div>
+                        <div className="text-[11px] font-mono mt-1.5 space-y-0.5">
+                          <div className={isLightOn ? 'text-amber-300 font-semibold' : 'text-neutral-500'}>
+                            {card.dayLine} {isLightOn && <span className="text-[10px] ml-1">(Vigente)</span>}
+                          </div>
+                          <div className={!isLightOn ? 'text-indigo-300 font-semibold' : 'text-neutral-500'}>
+                            {card.nightLine} {!isLightOn && <span className="text-[10px] ml-1">(Vigente)</span>}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] font-mono text-emerald-300/90 mt-1">
-                        {card.triggerPreview}
-                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleAutopilotSlot(card.key)}
+                        disabled={togglingSlot === card.key}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold border shrink-0 transition-colors inline-flex items-center gap-1.5 disabled:opacity-60 ${
+                          cfg.enabled
+                            ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/60'
+                            : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                        }`}
+                        title="Activar o pausar inmediatamente en el servidor"
+                      >
+                        {togglingSlot === card.key && <Loader2 className="w-3 h-3 animate-spin" />}
+                        {cfg.enabled ? 'ACTIVO' : 'PAUSADO'}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleToggleAutopilotSlot(card.key)}
-                      disabled={togglingSlot === card.key}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border shrink-0 transition-colors inline-flex items-center gap-1.5 disabled:opacity-60 ${
-                        cfg.enabled
-                          ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/60'
-                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
-                      }`}
-                      title="Activar o pausar inmediatamente en el servidor"
-                    >
-                      {togglingSlot === card.key && <Loader2 className="w-3 h-3 animate-spin" />}
-                      {cfg.enabled ? 'ACTIVO' : 'PAUSADO'}
-                    </button>
-                  </div>
-
-                  {card.key !== 'off' ? (
-                    <div className="space-y-2.5 pt-2 border-t border-neutral-800/80 text-xs">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="text-[11px] text-neutral-400 block mb-1">Fotoperiodo</label>
-                          <select
-                            value={cfg.photoperiod}
-                            onChange={e => updateAutopilotSlot(card.key, { photoperiod: e.target.value as any })}
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
-                          >
-                            <option value="both">Día y Noche</option>
-                            <option value="day">☀️ Solo Día</option>
-                            <option value="night">🌙 Solo Noche</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="text-[11px] text-neutral-400 block mb-1">Velocidad Turbina</label>
-                          <select
-                            value={cfg.windspeed}
-                            onChange={e => updateAutopilotSlot(card.key, { windspeed: e.target.value as any })}
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
-                          >
-                            <option value="low">Baja</option>
-                            <option value="med">Media</option>
-                            <option value="high">Alta</option>
-                            <option value="keep">Sin cambio</option>
-                          </select>
-                        </div>
+                    {/* RESUMEN COMPACTO EN 1 LÍNEA + BOTÓN DESPLEGAR AJUSTES */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-800/80">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        {card.key !== 'off' ? (
+                          <>
+                            <span className="px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-300">
+                              {cfg.photoperiod === 'both' ? 'Día y Noche' : cfg.photoperiod === 'day' ? '☀️ Solo Día' : '🌙 Solo Noche'}
+                            </span>
+                            {isTempMode && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-800/40 text-emerald-300">
+                                {cfg.thermostatMode === 'shelly_master'
+                                  ? `🎯 Maestro Shelly (${card.key === 'cool' ? '16°C' : '31°C'})`
+                                  : `🌡️ Interno ${cfg.temp_set}°C`}
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-300">
+                              Turbina: {fanLabelMap[cfg.windspeed] || cfg.windspeed}
+                            </span>
+                            {cfg.windshakeH !== 'keep' && (
+                              <span className="px-2 py-0.5 rounded bg-blue-950/40 border border-blue-800/40 text-blue-300">
+                                Osc: {cfg.windshakeH === 'on' ? 'ON' : 'OFF'}
+                              </span>
+                            )}
+                            {cfg.Sleeping_mode !== 'keep' && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-950/40 border border-indigo-800/40 text-indigo-300">
+                                Sleep: {cfg.Sleeping_mode === 'on' ? 'ON' : 'OFF'}
+                              </span>
+                            )}
+                            {cfg.timerMinutes > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-amber-950/40 border border-amber-800/40 text-amber-300">
+                                Timer Off: {cfg.timerMinutes}m
+                              </span>
+                            )}
+                            {autopilotControl.nightQuietMode && !isLightOn && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-950/60 border border-indigo-700/50 text-indigo-200">
+                                🌙 Silencioso activo
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="px-2 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-300">
+                              Corte inteligente según modo activo
+                            </span>
+                            {cfg.timerMinutes > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-800/40 text-emerald-300">
+                                Re-encender: {cfg.timerMinutes}m
+                              </span>
+                            )}
+                          </>
+                        )}
                       </div>
 
-                      {isTempMode && (
-                        <div className="bg-neutral-900/70 border border-neutral-800 rounded-lg p-2.5 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[11px] text-neutral-400 flex items-center gap-1">
-                              <Target className="w-3 h-3 text-emerald-400" />
-                              Control de Corte (°C):
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => updateAutopilotSlot(card.key, { thermostatMode: 'shelly_master' })}
-                                className={`px-2 py-1 rounded text-[11px] font-semibold border ${
-                                  cfg.thermostatMode === 'shelly_master'
-                                    ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
-                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
-                                }`}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedSlots(prev => ({ ...prev, [card.key]: !prev[card.key] }))
+                        }
+                        className="text-[11px] px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 flex items-center gap-1 shrink-0"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        {isExpanded ? 'Ocultar' : 'Ajustar Tuya'}
+                        {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      </button>
+                    </div>
+
+                    {/* AJUSTES DETALLADOS DESPLEGABLES */}
+                    {isExpanded && (
+                      card.key !== 'off' ? (
+                        <div className="space-y-2.5 pt-2 border-t border-neutral-800/80 text-xs">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="text-[11px] text-neutral-400 block mb-1">Fotoperiodo</label>
+                              <select
+                                value={cfg.photoperiod}
+                                onChange={e => updateAutopilotSlot(card.key, { photoperiod: e.target.value as any })}
+                                className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
                               >
-                                Maestro Shelly H&amp;T ({card.key === 'cool' ? '16°C' : '31°C'})
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
+                                <option value="both">Día y Noche</option>
+                                <option value="day">☀️ Solo Día</option>
+                                <option value="night">🌙 Solo Noche</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[11px] text-neutral-400 block mb-1">Velocidad Turbina</label>
+                              <select
+                                value={cfg.windspeed}
+                                onChange={e => updateAutopilotSlot(card.key, { windspeed: e.target.value as any })}
+                                className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                              >
+                                <option value="low">Baja</option>
+                                <option value="med">Media</option>
+                                <option value="high">Alta</option>
+                                <option value="keep">Sin cambio</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {isTempMode && (
+                            <div className="bg-neutral-900/70 border border-neutral-800 rounded-lg p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] text-neutral-400 flex items-center gap-1">
+                                  <Target className="w-3 h-3 text-emerald-400" />
+                                  Control de Corte (°C):
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateAutopilotSlot(card.key, { thermostatMode: 'shelly_master' })}
+                                    className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                      cfg.thermostatMode === 'shelly_master'
+                                        ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
+                                        : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                    }`}
+                                  >
+                                    Maestro Shelly H&amp;T ({card.key === 'cool' ? '16°C' : '31°C'})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateAutopilotSlot(card.key, {
+                                        thermostatMode: 'ac_internal',
+                                        temp_set: cfg.temp_set === 16 || cfg.temp_set === 31 ? (card.key === 'cool' ? 23 : 21) : cfg.temp_set,
+                                      })
+                                    }
+                                    className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                      cfg.thermostatMode === 'ac_internal'
+                                        ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
+                                        : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                                    }`}
+                                  >
+                                    Interno AC
+                                  </button>
+                                  {cfg.thermostatMode === 'ac_internal' && (
+                                    <input
+                                      type="number"
+                                      min={16}
+                                      max={31}
+                                      value={cfg.temp_set}
+                                      onChange={e =>
+                                        updateAutopilotSlot(card.key, {
+                                          temp_set: Math.min(31, Math.max(16, parseInt(e.target.value || '23', 10) || 23)),
+                                        })
+                                      }
+                                      className="w-14 bg-neutral-950 border border-cyan-700 rounded px-2 py-0.5 text-white text-xs font-mono text-center"
+                                    />
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <label className="text-[11px] text-neutral-400 block mb-1">Oscilación</label>
+                              <select
+                                value={cfg.windshakeH}
+                                onChange={e => updateAutopilotSlot(card.key, { windshakeH: e.target.value as TriStateToggle })}
+                                className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
+                              >
+                                <option value="keep">No tocar</option>
+                                <option value="on">Activar</option>
+                                <option value="off">Apagar</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[11px] text-neutral-400 block mb-1">Modo Sleep</label>
+                              <select
+                                value={cfg.Sleeping_mode}
+                                onChange={e => updateAutopilotSlot(card.key, { Sleeping_mode: e.target.value as TriStateToggle })}
+                                className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
+                              >
+                                <option value="keep">No tocar</option>
+                                <option value="on">Activar</option>
+                                <option value="off">Apagar</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[11px] text-neutral-400 block mb-1">Timer Off (min)</label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={1440}
+                                value={cfg.timerMinutes}
+                                onChange={e =>
                                   updateAutopilotSlot(card.key, {
-                                    thermostatMode: 'ac_internal',
-                                    temp_set: cfg.temp_set === 16 || cfg.temp_set === 31 ? (card.key === 'cool' ? 23 : 21) : cfg.temp_set,
+                                    timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
                                   })
                                 }
-                                className={`px-2 py-1 rounded text-[11px] font-semibold border ${
-                                  cfg.thermostatMode === 'ac_internal'
-                                    ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200'
-                                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
-                                }`}
-                              >
-                                Interno AC
-                              </button>
-                              {cfg.thermostatMode === 'ac_internal' && (
-                                <input
-                                  type="number"
-                                  min={16}
-                                  max={31}
-                                  value={cfg.temp_set}
-                                  onChange={e =>
-                                    updateAutopilotSlot(card.key, {
-                                      temp_set: Math.min(31, Math.max(16, parseInt(e.target.value || '23', 10) || 23)),
-                                    })
-                                  }
-                                  className="w-14 bg-neutral-950 border border-cyan-700 rounded px-2 py-0.5 text-white text-xs font-mono text-center"
-                                />
-                              )}
+                                placeholder="0 = Sin timer"
+                                className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs font-mono"
+                              />
                             </div>
                           </div>
                         </div>
-                      )}
-
-                      <div className="grid grid-cols-3 gap-2">
-                        <div>
-                          <label className="text-[11px] text-neutral-400 block mb-1">Oscilación</label>
-                          <select
-                            value={cfg.windshakeH}
-                            onChange={e => updateAutopilotSlot(card.key, { windshakeH: e.target.value as TriStateToggle })}
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
-                          >
-                            <option value="keep">No tocar</option>
-                            <option value="on">Activar</option>
-                            <option value="off">Apagar</option>
-                          </select>
+                      ) : (
+                        <div className="pt-2 border-t border-neutral-800/80 text-xs space-y-2">
+                          <p className="text-neutral-400">
+                            Apaga el Aire Portátil cuando el <strong className="text-emerald-300">Shelly H&amp;T</strong> confirma que volvió al rango objetivo (con corte de seguridad automático si se pasa del extremo opuesto).
+                          </p>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-neutral-400">Timer Auto-Reencendido (opcional, min):</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={1440}
+                              value={cfg.timerMinutes}
+                              onChange={e =>
+                                updateAutopilotSlot('off', {
+                                  timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
+                                })
+                              }
+                              className="w-24 bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1 text-white text-xs font-mono"
+                            />
+                          </div>
                         </div>
+                      )
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
-                        <div>
-                          <label className="text-[11px] text-neutral-400 block mb-1">Modo Sleep</label>
-                          <select
-                            value={cfg.Sleeping_mode}
-                            onChange={e => updateAutopilotSlot(card.key, { Sleeping_mode: e.target.value as TriStateToggle })}
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs"
-                          >
-                            <option value="keep">No tocar</option>
-                            <option value="on">Activar</option>
-                            <option value="off">Apagar</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="text-[11px] text-neutral-400 block mb-1">Timer Off (min)</label>
-                          <input
-                            type="number"
-                            min={0}
-                            max={1440}
-                            value={cfg.timerMinutes}
-                            onChange={e =>
-                              updateAutopilotSlot(card.key, {
-                                timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
-                              })
-                            }
-                            placeholder="0 = Sin timer"
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-white text-xs font-mono"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="pt-2 border-t border-neutral-800/80 text-xs space-y-2">
-                      <p className="text-neutral-400">
-                        Apaga el Aire Portátil apenas el <strong className="text-emerald-300">Shelly H&amp;T</strong> confirma que Temperatura y Humedad volvieron dentro de la Consigna activa.
-                      </p>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] text-neutral-400">Timer Auto-Reencendido (opcional, min):</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={1440}
-                          value={cfg.timerMinutes}
-                          onChange={e =>
-                            updateAutopilotSlot('off', {
-                              timerMinutes: Math.min(1440, Math.max(0, parseInt(e.target.value || '0', 10) || 0)),
-                            })
-                          }
-                          className="w-24 bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1 text-white text-xs font-mono"
-                        />
-                      </div>
-                    </div>
-                  )}
+            {/* BARRA DE PROTECCIONES, MODO NOCTURNO Y AUTO-GUARDADO */}
+            <div className="bg-neutral-950/60 border border-neutral-800 rounded-xl p-4 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <label className="text-[11px] text-neutral-400 block mb-1">Histéresis retorno (°C)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    max={5}
+                    value={autopilotState.hysteresis}
+                    onChange={e => {
+                      hasUnsavedAutopilotEdits.current = true;
+                      setAutopilotDirty(true);
+                      setAutopilotState(prev => ({ ...prev, hysteresis: parseFloat(e.target.value) || 0 }));
+                      scheduleAutopilotAutoSave();
+                    }}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  />
                 </div>
-              );
-            })}
-          </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-3 border-t border-neutral-800">
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <div className="flex items-center gap-2">
-                <label className="text-neutral-400">Histéresis retorno (°C):</label>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={0}
-                  max={5}
-                  value={autopilotState.hysteresis}
-                  onChange={e => {
-                    hasUnsavedAutopilotEdits.current = true;
-                    setAutopilotDirty(true);
-                    setAutopilotState(prev => ({ ...prev, hysteresis: parseFloat(e.target.value) || 0 }));
-                  }}
-                  className="w-20 bg-neutral-950 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
-                />
+                <div>
+                  <label className="text-[11px] text-neutral-400 block mb-1">Protección compresor (min)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={autopilotState.cooldown_minutes}
+                    onChange={e => {
+                      hasUnsavedAutopilotEdits.current = true;
+                      setAutopilotDirty(true);
+                      setAutopilotState(prev => ({
+                        ...prev,
+                        cooldown_minutes: Math.max(1, parseInt(e.target.value || '10', 10) || 10),
+                      }));
+                      scheduleAutopilotAutoSave();
+                    }}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-neutral-400 block mb-1">Respeto a Control Manual</label>
+                  <select
+                    value={autopilotControl.manualOverrideMinutes}
+                    disabled={savingControl}
+                    onChange={e =>
+                      handleSetAutopilotControl(
+                        { manualOverrideMinutes: parseInt(e.target.value, 10) },
+                        'Tiempo de respeto manual actualizado.'
+                      )
+                    }
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                  >
+                    <option value={0}>Desactivado</option>
+                    <option value={15}>Pausar 15 min</option>
+                    <option value={30}>Pausar 30 min (Rec.)</option>
+                    <option value={60}>Pausar 60 min</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-neutral-400 block mb-1">Watchdog Shelly H&amp;T</label>
+                  <select
+                    value={autopilotControl.staleSensorTimeoutMin}
+                    disabled={savingControl}
+                    onChange={e =>
+                      handleSetAutopilotControl(
+                        { staleSensorTimeoutMin: parseInt(e.target.value, 10) },
+                        'Watchdog anti-congelamiento actualizado.'
+                      )
+                    }
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                  >
+                    <option value={0}>Desactivado</option>
+                    <option value={30}>Apagar tras 30 min sin señal</option>
+                    <option value={40}>Apagar tras 40 min (Rec.)</option>
+                    <option value={60}>Apagar tras 60 min sin señal</option>
+                  </select>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <label className="text-neutral-400">Protección compresor (min):</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={autopilotState.cooldown_minutes}
-                  onChange={e => {
-                    hasUnsavedAutopilotEdits.current = true;
-                    setAutopilotDirty(true);
-                    setAutopilotState(prev => ({
-                      ...prev,
-                      cooldown_minutes: Math.max(1, parseInt(e.target.value || '10', 10) || 10),
-                    }));
-                  }}
-                  className="w-20 bg-neutral-950 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
-                />
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-neutral-800/80">
+                <button
+                  type="button"
+                  disabled={savingControl}
+                  onClick={() =>
+                    handleSetAutopilotControl(
+                      { nightQuietMode: !autopilotControl.nightQuietMode },
+                      !autopilotControl.nightQuietMode
+                        ? 'Modo Nocturno Silencioso activado (Vel. Baja + Sleep ON de Noche).'
+                        : 'Modo Nocturno Silencioso desactivado.'
+                    )
+                  }
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold border flex items-center gap-2 transition-all self-start ${
+                    autopilotControl.nightQuietMode
+                      ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                      : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  Modo Nocturno Silencioso (Vel. Baja + Sleep ON de Noche):{' '}
+                  <strong>{autopilotControl.nightQuietMode ? 'ACTIVADO' : 'Desactivado'}</strong>
+                </button>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {autopilotDirty && autoSaveStatus === 'idle' && (
+                    <span className="text-xs px-2.5 py-1 rounded-full bg-amber-950/60 border border-amber-600/50 text-amber-300 font-medium">
+                      Cambios pendientes
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSyncAutopilot}
+                    disabled={savingAutopilot}
+                    className="px-5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-lg flex items-center justify-center gap-2"
+                  >
+                    {savingAutopilot ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                    {savingAutopilot ? 'Sincronizando...' : 'Guardar Piloto Automático'}
+                  </button>
+                </div>
               </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              {autopilotDirty && (
-                <span className="text-xs px-2.5 py-1 rounded-full bg-amber-950/60 border border-amber-600/50 text-amber-300 font-medium">
-                  Cambios de parámetros sin guardar
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={handleSyncAutopilot}
-                disabled={savingAutopilot}
-                className="px-5 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-lg flex items-center justify-center gap-2"
-              >
-                {savingAutopilot ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                {savingAutopilot ? 'Sincronizando...' : 'Guardar Piloto Automático del Aire Portátil'}
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {/* REGLAS AVANZADAS & OTROS EQUIPOS (CUSTOM / BROADLINK IR) */}
+      {/* REGLAS AVANZADAS & OTROS EQUIPOS (COLAPSABLE POR DEFECTO SI NO HAY ACTIVAS) */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-6 shadow-xl">
-        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6">
+        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
           <div>
-            <h3 className="text-xl font-bold text-white flex items-center gap-2">
+            <h3 className="text-lg font-bold text-white flex items-center gap-2">
               <Zap className="w-5 h-5 text-amber-400" />
-              Reglas Avanzadas &amp; Otros Equipos (Custom / IR Broadlink)
+              Reglas Avanzadas &amp; Otros Equipos ({advancedRules.length})
+              <span className="text-xs font-normal text-neutral-400">
+                ({advancedRules.filter(r => r.is_active).length} activas)
+              </span>
             </h3>
-            <p className="text-sm text-neutral-400 mt-1">
-              Reglas personalizadas adicionales (ej: VPD, Ventilador nocturno, Modo Sleep) o comandos IR de otros equipos, siempre medidos desde el Shelly H&amp;T.
+            <p className="text-xs text-neutral-400 mt-0.5">
+              Reglas adicionales por VPD, horarios o equipos Broadlink IR heredados.
             </p>
           </div>
-          <button
-            onClick={openNewRuleModal}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-all shadow-md flex items-center gap-2 self-start sm:self-auto"
-          >
-            <Plus className="w-4 h-4" />
-            Nueva Regla Avanzada
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedRules(prev => !prev)}
+              className="px-3 py-2 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-200 rounded-lg text-xs font-medium flex items-center gap-1.5"
+            >
+              {showAdvancedRules ? 'Ocultar' : 'Mostrar'}
+              {showAdvancedRules ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              onClick={openNewRuleModal}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-medium transition-all shadow-md flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Nueva Regla Avanzada
+            </button>
+          </div>
         </div>
 
-        {advancedRules.length === 0 ? (
-          <div className="p-6 border border-dashed border-neutral-800 rounded-xl text-center text-neutral-500 text-sm">
-            No hay reglas personalizadas adicionales fuera del Piloto Automático 4-en-1. Usá &quot;+ Nueva Regla Avanzada&quot; si querés sumar acciones extra (por VPD, horario nocturno o equipos Broadlink IR).
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {advancedRules.map(rule => {
+        {showAdvancedRules && (
+          <div className="mt-5 pt-5 border-t border-neutral-800">
+            {advancedRules.length === 0 ? (
+              <div className="p-6 border border-dashed border-neutral-800 rounded-xl text-center text-neutral-500 text-sm">
+                No hay reglas personalizadas adicionales fuera del Piloto Automático 4-en-1.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {advancedRules.map(rule => {
               const matchedCmd =
                 commands.find(c => c.id === rule.command_id) || rule.broadlink_commands;
               const cmdMeta = matchedCmd ? parseCommandMeta(matchedCmd) : null;
@@ -2045,6 +2682,8 @@ export default function ClimateAutomationPanel() {
                 </div>
               );
             })}
+              </div>
+            )}
           </div>
         )}
       </div>

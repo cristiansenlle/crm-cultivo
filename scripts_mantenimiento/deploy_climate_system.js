@@ -117,6 +117,10 @@ async function run() {
       `${targetRoot}/src/lib/iot/tuyaClient.ts`
     );
     await ssh.putFile(
+      path.join(nextAppRoot, 'src/lib/iot/autopilotControl.ts'),
+      `${targetRoot}/src/lib/iot/autopilotControl.ts`
+    );
+    await ssh.putFile(
       path.join(nextAppRoot, 'src/app/api/iot/tuya-ac/route.ts'),
       `${targetRoot}/src/app/api/iot/tuya-ac/route.ts`
     );

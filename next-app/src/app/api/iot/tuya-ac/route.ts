@@ -11,6 +11,7 @@ import {
   sanitizeTuyaProperties,
   TuyaAcState,
 } from '@/lib/iot/tuyaClient';
+import { triggerManualOverrideHold } from '@/lib/iot/autopilotControl';
 
 export const dynamic = 'force-dynamic';
 
@@ -223,7 +224,10 @@ export async function POST(req: Request) {
         activeCommandId: null,
         activeCommandName: describeTuyaCommand({ ...state.rawProperties, ...props }),
       });
-      return NextResponse.json({ success: true, state });
+      const autopilotControl = triggerManualOverrideHold(
+        `Control manual directo (${describeTuyaCommand(props)})`
+      );
+      return NextResponse.json({ success: true, state, autopilotControl });
     }
 
     if (action === 'seed_presets') {
@@ -361,8 +365,9 @@ export async function POST(req: Request) {
         activeCommandId: cmd.id,
         activeCommandName: cmd.name,
       });
+      const autopilotControl = triggerManualOverrideHold(`Ejecución manual de escena "${cmd.name}"`);
 
-      return NextResponse.json({ success: true, state, executedPreset: cmd.name });
+      return NextResponse.json({ success: true, state, executedPreset: cmd.name, autopilotControl });
     }
 
     return NextResponse.json({ success: false, error: 'Acción no válida.' }, { status: 400 });

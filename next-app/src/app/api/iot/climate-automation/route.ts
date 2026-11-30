@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { sanitizeTuyaProperties } from '@/lib/iot/tuyaClient';
+import { readAutopilotControl, updateAutopilotControl } from '@/lib/iot/autopilotControl';
 
 export const dynamic = 'force-dynamic';
 
@@ -125,6 +126,7 @@ export async function GET() {
       latestTelemetry: telemetryRes.data?.[0] || null,
       devices: devicesRes.data || [],
       isLightOn,
+      autopilotControl: readAutopilotControl(),
     });
   } catch (error: any) {
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -209,6 +211,60 @@ export async function POST(req: Request) {
       const { error } = await supabase.from('climate_profiles').delete().eq('id', profileId);
       if (error) throw error;
       return NextResponse.json({ success: true, message: 'Perfil eliminado con éxito' });
+    }
+
+    if (action === 'set_autopilot_control') {
+      const current = readAutopilotControl();
+      const patch: Record<string, any> = {};
+
+      if (body.manualOverrideMinutes !== undefined && Number.isFinite(Number(body.manualOverrideMinutes))) {
+        patch.manualOverrideMinutes = Math.max(0, Math.min(240, Math.round(Number(body.manualOverrideMinutes))));
+      }
+      if (typeof body.nightQuietMode === 'boolean') {
+        patch.nightQuietMode = body.nightQuietMode;
+      }
+      if (body.staleSensorTimeoutMin !== undefined && Number.isFinite(Number(body.staleSensorTimeoutMin))) {
+        patch.staleSensorTimeoutMin = Math.max(0, Math.min(240, Math.round(Number(body.staleSensorTimeoutMin))));
+      }
+
+      if (body.masterMode === 'auto') {
+        patch.masterMode = 'auto';
+        patch.pauseUntil = null;
+        patch.pauseReason = null;
+        patch.lastDecision = {
+          ...(current.lastDecision || {}),
+          status: 'idle',
+          headline: 'Piloto Automático reactivado — esperando próxima evaluación o lectura Shelly H&T',
+          detail: null,
+          evaluatedAt: new Date().toISOString(),
+        };
+      } else if (body.masterMode === 'paused') {
+        const mins = Math.max(1, Math.min(480, Math.round(Number(body.pauseMinutes || 30))));
+        patch.masterMode = 'paused';
+        patch.pauseUntil = new Date(Date.now() + mins * 60_000).toISOString();
+        patch.pauseReason = 'user_pause';
+        patch.lastDecision = {
+          ...(current.lastDecision || {}),
+          status: 'paused',
+          headline: `Piloto Automático en PAUSA por ${mins} min`,
+          detail: 'Pausado manualmente desde la barra de control maestro.',
+          evaluatedAt: new Date().toISOString(),
+        };
+      } else if (body.masterMode === 'manual') {
+        patch.masterMode = 'manual';
+        patch.pauseUntil = null;
+        patch.pauseReason = null;
+        patch.lastDecision = {
+          ...(current.lastDecision || {}),
+          status: 'manual',
+          headline: 'Piloto Automático en modo MANUAL — control 100% directo',
+          detail: 'El motor automático no enviará órdenes al Aire Portátil hasta volver a AUTO.',
+          evaluatedAt: new Date().toISOString(),
+        };
+      }
+
+      const autopilotControl = updateAutopilotControl(patch);
+      return NextResponse.json({ success: true, autopilotControl });
     }
 
     if (action === 'sync_tuya_autopilot') {

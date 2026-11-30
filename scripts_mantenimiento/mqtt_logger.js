@@ -347,6 +347,7 @@ function updateBroadlinkEquipmentState(equipment, statePatch, executingSeq = und
         powerState: resolvedPower === 'off' ? 'off' : 'on',
         activeCommandId: statePatch.activeCommandId !== undefined ? statePatch.activeCommandId : (prev?.activeCommandId ?? null),
         activeCommandName: statePatch.activeCommandName !== undefined ? statePatch.activeCommandName : (prev?.activeCommandName ?? null),
+        activeMode: statePatch.activeMode !== undefined ? statePatch.activeMode : (prev?.activeMode ?? null),
         isSequence: statePatch.isSequence !== undefined ? Boolean(statePatch.isSequence) : Boolean(prev?.isSequence),
         steps: statePatch.steps !== undefined ? statePatch.steps : prev?.steps,
         source: statePatch.source || 'automation',
@@ -364,6 +365,126 @@ function updateBroadlinkEquipmentState(equipment, statePatch, executingSeq = und
 }
 
 const equipmentLastAutoSwitch = {};
+
+// ==========================================
+// CONTROL MAESTRO DE PILOTO AUTOMÁTICO & WATCHDOG
+// ==========================================
+const AUTOPILOT_CONTROL_FILE = '/opt/crm-cannabis-next/autopilot_control.json';
+let lastShellyTelemetryAt = null;
+let lastWaterAlertAt = 0;
+let lastOfflineAlertAt = 0;
+let lastSafetyCutoffAt = 0;
+const tuyaRuntimeMeta = {
+  online: null,
+  offlineSince: null,
+  waterFull: false,
+  sensorErrors: [],
+  activeMode: null,
+  tempSet: null,
+  lastAutoCommandAt: 0,
+};
+
+function defaultAutopilotControl() {
+  return {
+    masterMode: 'auto',
+    pauseUntil: null,
+    pauseReason: null,
+    manualOverrideMinutes: 30,
+    nightQuietMode: false,
+    staleSensorTimeoutMin: 40,
+    lastDecision: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function writeAutopilotControlAtomic(store) {
+  try {
+    const dir = path.dirname(AUTOPILOT_CONTROL_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${AUTOPILOT_CONTROL_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmp, AUTOPILOT_CONTROL_FILE);
+  } catch (e) {
+    console.warn('[AUTOPILOT CTRL] Error escribiendo estado:', e.message);
+  }
+}
+
+function readAutopilotControl() {
+  const defaults = defaultAutopilotControl();
+  try {
+    if (fs.existsSync(AUTOPILOT_CONTROL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(AUTOPILOT_CONTROL_FILE, 'utf8'));
+      const store = {
+        masterMode: parsed.masterMode === 'paused' || parsed.masterMode === 'manual' ? parsed.masterMode : 'auto',
+        pauseUntil: typeof parsed.pauseUntil === 'string' ? parsed.pauseUntil : null,
+        pauseReason: parsed.pauseReason === 'user_pause' || parsed.pauseReason === 'manual_override' ? parsed.pauseReason : null,
+        manualOverrideMinutes: Number.isFinite(Number(parsed.manualOverrideMinutes))
+          ? Math.max(0, Math.min(240, Math.round(Number(parsed.manualOverrideMinutes))))
+          : defaults.manualOverrideMinutes,
+        nightQuietMode: Boolean(parsed.nightQuietMode),
+        staleSensorTimeoutMin: Number.isFinite(Number(parsed.staleSensorTimeoutMin))
+          ? Math.max(0, Math.min(240, Math.round(Number(parsed.staleSensorTimeoutMin))))
+          : defaults.staleSensorTimeoutMin,
+        lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
+      };
+      if (store.masterMode === 'paused' && store.pauseUntil) {
+        const untilMs = new Date(store.pauseUntil).getTime();
+        if (!Number.isNaN(untilMs) && Date.now() >= untilMs) {
+          store.masterMode = 'auto';
+          store.pauseUntil = null;
+          store.pauseReason = null;
+          store.updatedAt = new Date().toISOString();
+          writeAutopilotControlAtomic(store);
+        }
+      }
+      return store;
+    }
+  } catch (e) {}
+  return defaults;
+}
+
+function writeAutopilotControl(patch) {
+  const current = readAutopilotControl();
+  const next = {
+    ...current,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  writeAutopilotControlAtomic(next);
+  return next;
+}
+
+async function notifyClimateWhatsApp(message) {
+  try {
+    const response = await fetch('http://127.0.0.1:5007/send-message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '5491156548820@c.us', message }),
+    });
+    if (!response.ok) {
+      console.warn('[CLIMA WA] Server respondió status:', response.status);
+    }
+  } catch (e) {
+    // Ignorar fallo si servicio WhatsApp no está levantado
+  }
+}
+
+async function initLastShellyTelemetryAt() {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/daily_telemetry?select=created_at&order=created_at.desc&limit=1`, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` }
+    });
+    if (res.ok) {
+      const rows = await res.json();
+      if (rows?.[0]?.created_at) {
+        const ts = new Date(rows[0].created_at).getTime();
+        if (!Number.isNaN(ts)) lastShellyTelemetryAt = ts;
+      }
+    }
+  } catch (e) {}
+}
+initLastShellyTelemetryAt();
 
 // ==========================================
 // CLIENTE TUYA CLOUD v2.0 (AIRE PORTÁTIL WI-FI)
@@ -486,7 +607,18 @@ let lastTuyaWaterWarnAt = 0;
 async function syncTuyaAcDigitalTwin() {
   if (!isTuyaConfigured()) return;
   try {
-    const shadow = await tuyaRequest('GET', `/v2.0/cloud/thing/${TUYA_AC_DEVICE_ID}/shadow/properties`);
+    const [thing, shadow] = await Promise.all([
+      tuyaRequest('GET', `/v2.0/cloud/thing/${TUYA_AC_DEVICE_ID}`),
+      tuyaRequest('GET', `/v2.0/cloud/thing/${TUYA_AC_DEVICE_ID}/shadow/properties`),
+    ]);
+    const isOnline = Boolean(thing?.result?.is_online);
+    tuyaRuntimeMeta.online = isOnline;
+    if (!isOnline) {
+      if (!tuyaRuntimeMeta.offlineSince) tuyaRuntimeMeta.offlineSince = Date.now();
+    } else {
+      tuyaRuntimeMeta.offlineSince = null;
+    }
+
     const propList = shadow?.result?.properties || [];
     const props = {};
     for (const p of propList) {
@@ -494,9 +626,20 @@ async function syncTuyaAcDigitalTwin() {
     }
 
     const faultCode = Number(props.Fault || 0) || 0;
-    if ((faultCode & 4) !== 0 && Date.now() - lastTuyaWaterWarnAt > 15 * 60 * 1000) {
+    tuyaRuntimeMeta.waterFull = (faultCode & 4) !== 0;
+    tuyaRuntimeMeta.sensorErrors = [];
+    if ((faultCode & 1) !== 0) tuyaRuntimeMeta.sensorErrors.push('E1');
+    if ((faultCode & 2) !== 0) tuyaRuntimeMeta.sensorErrors.push('E2');
+    tuyaRuntimeMeta.activeMode = props.mode || null;
+    tuyaRuntimeMeta.tempSet = typeof props.temp_set === 'number' ? props.temp_set : null;
+
+    if (tuyaRuntimeMeta.waterFull && Date.now() - lastTuyaWaterWarnAt > 15 * 60 * 1000) {
       lastTuyaWaterWarnAt = Date.now();
       console.warn('[TUYA AC] ⚠️ ALERTA: Tanque de agua del Aire Portátil lleno (warter_full).');
+    }
+    if (tuyaRuntimeMeta.waterFull && Date.now() - lastWaterAlertAt > 60 * 60 * 1000) {
+      lastWaterAlertAt = Date.now();
+      notifyClimateWhatsApp('⚠️ *ALERTA CLIMA*: El *Aire Portátil* reporta depósito de agua lleno (`warter_full`). Vaciá el tanque para evitar paradas.');
     }
 
     const nextPowerState = props.Power ? 'on' : 'off';
@@ -513,10 +656,91 @@ async function syncTuyaAcDigitalTwin() {
 
     const keepPrevMetadata = prev && !powerFlipped && (nextPowerState === 'off' || modeMatchesPrev);
 
+    // Detección automática de intervención manual externa (SmartLife o botón físico)
+    const ctrl = readAutopilotControl();
+    if (
+      powerFlipped &&
+      Date.now() - tuyaRuntimeMeta.lastAutoCommandAt > 90000 &&
+      ctrl.masterMode === 'auto' &&
+      ctrl.manualOverrideMinutes > 0
+    ) {
+      const pauseUntil = new Date(Date.now() + ctrl.manualOverrideMinutes * 60000).toISOString();
+      console.log(`[CLIMA AUTO] ✋ Cambio manual externo detectado en Aire Portátil (${nextPowerState.toUpperCase()}) -> pausando piloto ${ctrl.manualOverrideMinutes} min.`);
+      writeAutopilotControl({
+        masterMode: 'paused',
+        pauseReason: 'manual_override',
+        pauseUntil,
+        lastDecision: {
+          ...(ctrl.lastDecision || {}),
+          status: 'paused',
+          headline: `Respeto de control manual activo (${ctrl.manualOverrideMinutes} min)`,
+          detail: `Cambio manual externo detectado (${nextPowerState === 'on' ? 'encendido' : 'apagado'} desde SmartLife o equipo físico).`,
+          deviceOnline: isOnline,
+          waterFull: tuyaRuntimeMeta.waterFull,
+          evaluatedAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    // Watchdog anti-congelamiento / sensor Shelly H&T congelado
+    const isShellyMasterRunning =
+      (props.mode === 'cold' && props.temp_set === 16) ||
+      (props.mode === 'hot' && props.temp_set === 31) ||
+      prev?.source === 'automation';
+    if (
+      ctrl.staleSensorTimeoutMin > 0 &&
+      props.Power === true &&
+      isOnline &&
+      lastShellyTelemetryAt &&
+      isShellyMasterRunning &&
+      Date.now() - lastShellyTelemetryAt > ctrl.staleSensorTimeoutMin * 60000 &&
+      Date.now() - lastSafetyCutoffAt > 30 * 60000
+    ) {
+      lastSafetyCutoffAt = Date.now();
+      tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
+      const staleMin = Math.round((Date.now() - lastShellyTelemetryAt) / 60000);
+      console.warn(`[WATCHDOG CLIMA] 🛑 Shelly H&T sin lecturas hace ${staleMin} min con Aire Portátil encendido -> Corte de seguridad ejecutado!`);
+      try {
+        await issueTuyaProperties({ Power: false }, TUYA_AC_DEVICE_ID);
+        updateBroadlinkEquipmentState('Aire Portátil', {
+          powerState: 'off',
+          activeCommandId: null,
+          activeCommandName: `Corte de seguridad (Shelly H&T sin señal hace ${staleMin}m)`,
+          activeMode: props.mode || null,
+          isSequence: false,
+          source: 'automation',
+          ruleName: 'Watchdog Shelly H&T',
+        });
+        await insertSupabase('climate_automation_logs', {
+          rule_id: null,
+          event_description: `🛑 Watchdog Seguridad: Shelly H&T sin lecturas hace ${staleMin} min (> ${ctrl.staleSensorTimeoutMin} min)`,
+          triggered_value: lastKnownTC ?? 0,
+          mode: isLightOn ? 'day' : 'night',
+          command_name: 'Corte de seguridad Aire Portátil',
+        });
+        writeAutopilotControl({
+          lastDecision: {
+            status: 'safety_cutoff',
+            headline: `🛑 Corte de seguridad ejecutado (Shelly H&T sin señal hace ${staleMin} min)`,
+            detail: 'Se apagó el Aire Portátil para evitar enfriamiento/calentamiento continuo.',
+            deviceOnline: isOnline,
+            waterFull: tuyaRuntimeMeta.waterFull,
+            lastShellyAt: new Date(lastShellyTelemetryAt).toISOString(),
+            evaluatedAt: new Date().toISOString(),
+          },
+        });
+        notifyClimateWhatsApp(`🛑 *CORTE DE SEGURIDAD CLIMA*: El sensor Shelly H&T lleva *${staleMin} min* sin reportar y el Aire Portátil estaba encendido. Se apagó automáticamente por seguridad.`);
+        return;
+      } catch (cutoffErr) {
+        console.error('[WATCHDOG CLIMA] Error en corte de seguridad:', cutoffErr.message);
+      }
+    }
+
     updateBroadlinkEquipmentState('Aire Portátil', {
       powerState: nextPowerState,
       activeCommandId: keepPrevMetadata ? prev.activeCommandId : null,
       activeCommandName: keepPrevMetadata && prev.activeCommandName ? prev.activeCommandName : liveLabel,
+      activeMode: props.mode || null,
       isSequence: false,
       source: keepPrevMetadata ? (prev.source || 'manual_sync') : 'manual_sync',
       ruleName: keepPrevMetadata ? (prev.ruleName ?? null) : null,
@@ -550,7 +774,7 @@ function getLiveParamValue(param, tC, rh, vpdLeaf) {
   return tC;
 }
 
-function evaluateSingleCondition(param, cond, source, manualVal, hysteresis, activeProfile, mode, tC, rh, vpdLeaf) {
+function evaluateSingleCondition(param, cond, source, manualVal, hysteresis, activeProfile, mode, tC, rh, vpdLeaf, extraCtx = {}) {
   const hyst = Math.max(0, Number(hysteresis) || 0);
   const src = source || 'manual';
 
@@ -568,10 +792,64 @@ function evaluateSingleCondition(param, cond, source, manualVal, hysteresis, act
       const tLow = Number((tMin + effTempHyst).toFixed(2));
       const tHigh = Number((tMax - effTempHyst).toFixed(2));
       const hHigh = Number((hMax - effHumHyst).toFixed(1));
-      const met = tC >= tLow && tC <= tHigh && rh <= hHigh;
+
+      const hasHumRule = extraCtx.hasActiveHumidityRule !== false;
+      const eqMode = extraCtx.currentEquipmentMode || null;
+
+      if (eqMode === 'cold') {
+        if (tC < tMin) {
+          return {
+            met: true,
+            label: `Corte seguridad Frío (Temp ${tC}°C < Mín ${tMin}°C)`,
+            measuredValue: tC
+          };
+        }
+        const met = tC <= tHigh && (!hasHumRule || rh <= hHigh);
+        return {
+          met,
+          label: hasHumRule
+            ? `Frío en rango (${tC}°C <= ${tHigh}°C y Hum <= ${hHigh}%)`
+            : `Frío en rango (Temp <= ${tHigh}°C)`,
+          measuredValue: tC
+        };
+      }
+
+      if (eqMode === 'hot') {
+        if (tC > tMax) {
+          return {
+            met: true,
+            label: `Corte seguridad Calor (Temp ${tC}°C > Máx ${tMax}°C)`,
+            measuredValue: tC
+          };
+        }
+        return {
+          met: tC >= tLow,
+          label: `Calor en rango (Temp >= ${tLow}°C)`,
+          measuredValue: tC
+        };
+      }
+
+      if (eqMode === 'wet') {
+        if (tC < tMin) {
+          return {
+            met: true,
+            label: `Corte Deshumidificar (Temp ${tC}°C < Mín ${tMin}°C)`,
+            measuredValue: rh
+          };
+        }
+        return {
+          met: rh <= hHigh,
+          label: `Deshumidificar en rango (Hum <= ${hHigh}%)`,
+          measuredValue: rh
+        };
+      }
+
+      const met = tC >= tLow && tC <= tHigh && (!hasHumRule || rh <= hHigh);
       return {
         met,
-        label: `Todo en rango Consigna (${tLow}–${tHigh}°C y Hum <= ${hHigh}%)`,
+        label: hasHumRule
+          ? `Todo en rango Consigna (${tLow}–${tHigh}°C y Hum <= ${hHigh}%)`
+          : `Temp en rango Consigna (${tLow}–${tHigh}°C)`,
         measuredValue: tC
       };
     }
@@ -651,6 +929,12 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
   lastAutomationEval = now;
 
   try {
+    const autopilotCtrl = readAutopilotControl();
+    const pauseUntilMs = autopilotCtrl.pauseUntil ? new Date(autopilotCtrl.pauseUntil).getTime() : 0;
+    const isTuyaHeld =
+      autopilotCtrl.masterMode === 'manual' ||
+      (autopilotCtrl.masterMode === 'paused' && pauseUntilMs > now);
+
     const { data: profiles } = await getSupabase('climate_profiles');
     const activeProfile = profiles?.find(p => p.is_active);
     if (!activeProfile) return;
@@ -662,13 +946,62 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
       if (pA !== pB) return pA - pB;
       return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
     });
-    if (activeRules.length === 0) return;
 
     const { data: commands } = await getSupabase('broadlink_commands');
 
     const mode = isLightOn ? 'day' : 'night';
     const store = readBroadlinkEquipmentStore();
     const triggeredEquipments = new Set();
+    const shellyIso = lastShellyTelemetryAt ? new Date(lastShellyTelemetryAt).toISOString() : null;
+
+    if (isTuyaHeld) {
+      const remMin = autopilotCtrl.masterMode === 'paused' && pauseUntilMs > now
+        ? Math.max(1, Math.ceil((pauseUntilMs - now) / 60000))
+        : 0;
+      writeAutopilotControl({
+        lastDecision: {
+          status: autopilotCtrl.masterMode === 'manual' ? 'manual' : 'paused',
+          headline:
+            autopilotCtrl.masterMode === 'manual'
+              ? 'Modo MANUAL activo — el piloto automático no interviene'
+              : autopilotCtrl.pauseReason === 'manual_override'
+              ? `Respeto de intervención manual (retoma en ${remMin} min)`
+              : `Piloto automático en PAUSA (retoma en ${remMin} min)`,
+          detail: `Shelly H&T: ${tC}°C • ${rh}% • VPD ${vpdLeaf} kPa (${mode === 'day' ? 'Día' : 'Noche'})`,
+          photoperiod: mode,
+          tC,
+          rh,
+          vpd: vpdLeaf,
+          deviceOnline: tuyaRuntimeMeta.online,
+          waterFull: tuyaRuntimeMeta.waterFull,
+          lastShellyAt: shellyIso,
+          evaluatedAt: new Date(now).toISOString(),
+        },
+      });
+    }
+
+    if (activeRules.length === 0) {
+      if (!isTuyaHeld) {
+        writeAutopilotControl({
+          lastDecision: {
+            status: 'idle',
+            headline: 'Sin reglas activas — activá un modo en el Piloto Automático',
+            detail: `Shelly H&T: ${tC}°C • ${rh}% • VPD ${vpdLeaf} kPa`,
+            photoperiod: mode,
+            tC,
+            rh,
+            vpd: vpdLeaf,
+            deviceOnline: tuyaRuntimeMeta.online,
+            waterFull: tuyaRuntimeMeta.waterFull,
+            lastShellyAt: shellyIso,
+            evaluatedAt: new Date(now).toISOString(),
+          },
+        });
+      }
+      return;
+    }
+
+    let tuyaDecision = null;
 
     for (const rule of activeRules) {
       if (rule.mode !== 'both' && rule.mode !== mode) continue;
@@ -677,6 +1010,11 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
       if (!matchedCmd) continue;
 
       const { equipment, powerEffect } = parseBroadlinkCommandMeta(matchedCmd);
+      const isTuyaTarget = equipment === 'Aire Portátil' || matchedCmd.hex_code?.startsWith('TUYA:');
+
+      if (isTuyaTarget && isTuyaHeld) {
+        continue;
+      }
 
       // Máximo 1 regla ganadora por equipo por ciclo de evaluación (respeta prioridad P1..Pn)
       if (triggeredEquipments.has(equipment)) continue;
@@ -691,27 +1029,25 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
           ? 'deactivate'
           : 'activate';
 
-      // Protección Anti-Doble Disparo con Gemelo Digital
       const eqState = store.equipmentStates[equipment];
-      if (effectiveAction === 'deactivate' && (!eqState || eqState.powerState === 'off')) {
-        continue; // Ya está apagado
-      }
-      if (effectiveAction === 'activate') {
-        if (eqState && eqState.powerState === 'on' && eqState.activeCommandId === matchedCmd.id) {
-          continue; // Ya está encendido con este mismo comando/modo
-        }
-        if (powerEffect === 'toggle' && eqState && eqState.powerState === 'on') {
-          continue; // Evitar mandar un toggle On/Off que apagaría un equipo ya encendido
-        }
-      }
+      const currentEquipmentMode =
+        eqState?.activeMode ||
+        (eqState?.activeCommandName?.toLowerCase().includes('calor')
+          ? 'hot'
+          : eqState?.activeCommandName?.toLowerCase().includes('deshum')
+          ? 'wet'
+          : eqState?.activeCommandName?.toLowerCase().includes('frío')
+          ? 'cold'
+          : null);
 
-      // Protección de compresor (Cooldown a nivel de Regla + a nivel de Equipo)
-      const lastRuleTrigger = ruleCooldowns[rule.id] || (rule.last_triggered_at ? new Date(rule.last_triggered_at).getTime() : 0);
-      const lastEquipTrigger = equipmentLastAutoSwitch[equipment] || 0;
-      const cooldownMs = (rule.cooldown_minutes || 10) * 60 * 1000;
-      if (now - Math.max(lastRuleTrigger, lastEquipTrigger) < cooldownMs) continue;
+      const hasActiveHumidityRule = activeRules.some(ar => {
+        if (!ar.is_active || (ar.mode !== 'both' && ar.mode !== mode)) return false;
+        if (ar.target_parameter !== 'humidity') return false;
+        const c = commands?.find(x => x.id === ar.command_id);
+        return c ? parseBroadlinkCommandMeta(c).equipment === equipment : false;
+      });
 
-      // Evaluar condición primaria
+      // Evaluar condición primaria primero para informar decisiones exactas aunque esté en cooldown
       const primary = evaluateSingleCondition(
         rule.target_parameter,
         rule.condition,
@@ -722,7 +1058,8 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
         mode,
         tC,
         rh,
-        vpdLeaf
+        vpdLeaf,
+        { hasActiveHumidityRule, currentEquipmentMode }
       );
       if (!primary.met) continue;
 
@@ -743,6 +1080,63 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
         );
         if (!secondary.met) continue;
         secondaryLabel = ` Y ${secondary.label}`;
+      }
+
+      // Protección Anti-Doble Disparo con Gemelo Digital
+      if (effectiveAction === 'deactivate' && (!eqState || eqState.powerState === 'off')) {
+        continue; // Ya está apagado
+      }
+      if (effectiveAction === 'activate') {
+        if (eqState && eqState.powerState === 'on' && eqState.activeCommandId === matchedCmd.id) {
+          if (isTuyaTarget && !tuyaDecision) {
+            tuyaDecision = {
+              status: 'active',
+              headline: `Operando en "${matchedCmd.name}" (${primary.label})`,
+              detail: 'Cortará automáticamente cuando el Shelly H&T vuelva al rango de Consigna.',
+            };
+          }
+          continue; // Ya está encendido con este mismo comando/modo
+        }
+        if (powerEffect === 'toggle' && eqState && eqState.powerState === 'on') {
+          continue; // Evitar mandar un toggle On/Off que apagaría un equipo ya encendido
+        }
+      }
+
+      // Protección de compresor (Cooldown a nivel de Regla + a nivel de Equipo)
+      const lastRuleTrigger = ruleCooldowns[rule.id] || (rule.last_triggered_at ? new Date(rule.last_triggered_at).getTime() : 0);
+      const lastEquipTrigger = equipmentLastAutoSwitch[equipment] || 0;
+      const cooldownMs = (rule.cooldown_minutes || 10) * 60 * 1000;
+      const elapsedSinceLast = now - Math.max(lastRuleTrigger, lastEquipTrigger);
+      if (elapsedSinceLast < cooldownMs) {
+        const remainingSec = Math.max(1, Math.ceil((cooldownMs - elapsedSinceLast) / 1000));
+        if (isTuyaTarget && !tuyaDecision) {
+          const mins = Math.floor(remainingSec / 60);
+          const secs = remainingSec % 60;
+          tuyaDecision = {
+            status: 'cooldown',
+            cooldownRemainingSec: remainingSec,
+            headline: `Esperando protección de compresor (${mins}m ${secs}s restantes)`,
+            detail: `Listo para ejecutar "${rule.name}" apenas termine la pausa de seguridad.`,
+          };
+        }
+        continue;
+      }
+
+      // Guardia OFFLINE antes de enviar orden a Tuya Cloud
+      if (matchedCmd.hex_code?.startsWith('TUYA:') && tuyaRuntimeMeta.online === false) {
+        if (!tuyaDecision) {
+          tuyaDecision = {
+            status: 'offline',
+            headline: `Aire Portátil OFFLINE en SmartLife — no se pudo ejecutar "${rule.name}"`,
+            detail: 'Verificá alimentación eléctrica o Wi-Fi del aire acondicionado portátil.',
+          };
+        }
+        const offlineElapsed = tuyaRuntimeMeta.offlineSince ? now - tuyaRuntimeMeta.offlineSince : 0;
+        if (offlineElapsed > 15 * 60 * 1000 && now - lastOfflineAlertAt > 60 * 60 * 1000) {
+          lastOfflineAlertAt = now;
+          notifyClimateWhatsApp(`📡 *ALERTA CLIMA*: El piloto necesita activar *${rule.name}* (${tC}°C / ${rh}%), pero el *Aire Portátil* figura *OFFLINE* en SmartLife hace más de 15 min.`);
+        }
+        continue;
       }
 
       const targetPowerState = effectiveAction === 'deactivate' ? 'off' : 'on';
@@ -797,7 +1191,12 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
         }
       } else if (matchedCmd.hex_code.startsWith('TUYA:')) {
         try {
-          const tuyaProps = JSON.parse(matchedCmd.hex_code.slice(5));
+          let tuyaProps = JSON.parse(matchedCmd.hex_code.slice(5));
+          let quietNote = '';
+          if (autopilotCtrl.nightQuietMode && mode === 'night' && tuyaProps.Power !== false) {
+            tuyaProps = { ...tuyaProps, windspeed: 'low', Sleeping_mode: true };
+            quietNote = ' (Nocturno silencioso)';
+          }
           let targetDeviceId = TUYA_AC_DEVICE_ID;
           if (typeof matchedCmd.device_ip === 'string' && matchedCmd.device_ip.trim().startsWith('{')) {
             try {
@@ -807,6 +1206,7 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
               }
             } catch (e) {}
           }
+          tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
           await issueTuyaProperties(tuyaProps, targetDeviceId);
           updateBroadlinkEquipmentState(
             equipment,
@@ -814,16 +1214,27 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
               powerState: targetPowerState,
               powerEffect,
               activeCommandId: matchedCmd.id,
-              activeCommandName: matchedCmd.name,
+              activeCommandName: matchedCmd.name + quietNote,
+              activeMode: tuyaProps.Power === false ? (tuyaRuntimeMeta.activeMode || null) : (tuyaProps.mode || null),
               isSequence: false,
               steps: undefined,
               source: 'automation',
               ruleName: rule.name
             }
           );
-          console.log(`[TUYA AC] ✅ Escena Wi-Fi "${matchedCmd.name}" enviada a ${targetDeviceId}.`);
+          tuyaDecision = {
+            status: targetPowerState === 'off' ? 'in_range' : 'active',
+            headline: `Regla disparada: ${rule.name}${quietNote}`,
+            detail: `${primary.label}${secondaryLabel}`,
+          };
+          console.log(`[TUYA AC] ✅ Escena Wi-Fi "${matchedCmd.name}${quietNote}" enviada a ${targetDeviceId}.`);
         } catch (e) {
           console.error(`[TUYA AC] ❌ Error ejecutando escena "${matchedCmd.name}":`, e.message);
+          tuyaDecision = {
+            status: 'offline',
+            headline: `Error enviando "${matchedCmd.name}": ${e.message}`,
+            detail: 'Se reintentará automáticamente en 60s.',
+          };
           // Permitir reintento tras 60s en lugar de bloquear todo el cooldown si Tuya tuvo un fallo transitorio
           ruleCooldowns[rule.id] = now - cooldownMs + 60000;
           equipmentLastAutoSwitch[equipment] = now - cooldownMs + 60000;
@@ -862,6 +1273,46 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ last_triggered_at: new Date().toISOString() })
+      });
+    }
+
+    if (!isTuyaHeld) {
+      if (!tuyaDecision) {
+        const acState = readBroadlinkEquipmentStore().equipmentStates['Aire Portátil'];
+        if (acState?.powerState === 'on') {
+          tuyaDecision = {
+            status: 'active',
+            headline: `Aire encendido (${acState.activeCommandName || 'activo'}) — esperando retorno a Consigna`,
+            detail: `Shelly H&T: ${tC}°C • ${rh}% • VPD ${vpdLeaf} kPa (${mode === 'day' ? 'Día' : 'Noche'})`,
+          };
+        } else {
+          const tMin = getProfileBound(activeProfile, mode, 'temperature', 'min');
+          const tMax = getProfileBound(activeProfile, mode, 'temperature', 'max');
+          const hMax = getProfileBound(activeProfile, mode, 'humidity', 'max');
+          const isOutOfRange =
+            (tMax !== null && tC > tMax) || (tMin !== null && tC < tMin) || (hMax !== null && rh > hMax);
+          tuyaDecision = {
+            status: isOutOfRange ? 'idle' : 'in_range',
+            headline: isOutOfRange
+              ? 'Fuera de Consigna, pero la regla correspondiente está pausada'
+              : `Clima dentro de Consigna (${mode === 'day' ? 'Día' : 'Noche'}) — Aire en reposo`,
+            detail: `Shelly H&T: ${tC}°C • ${rh}% • VPD ${vpdLeaf} kPa`,
+          };
+        }
+      }
+
+      writeAutopilotControl({
+        lastDecision: {
+          ...tuyaDecision,
+          photoperiod: mode,
+          tC,
+          rh,
+          vpd: vpdLeaf,
+          deviceOnline: tuyaRuntimeMeta.online,
+          waterFull: tuyaRuntimeMeta.waterFull,
+          lastShellyAt: shellyIso,
+          evaluatedAt: new Date().toISOString(),
+        },
       });
     }
   } catch (e) {
@@ -953,6 +1404,7 @@ let lastBroadlinkHealTime = 0;
 const shellyHtCache = {};
 
 async function persistAndEvaluateTelemetry(deviceId, tC, rh, sourceLabel = 'shelly_mqtt') {
+  lastShellyTelemetryAt = Date.now();
   const leafTemp = tC - 1.5;
   const svpLeaf = 0.61078 * Math.exp((17.27 * leafTemp) / (leafTemp + 237.3));
   const svpAir = 0.61078 * Math.exp((17.27 * tC) / (tC + 237.3));
@@ -1032,6 +1484,7 @@ client.on('message', async (topic, message) => {
             lastKnownTC = tC;
             lastKnownRH = rh;
             lastKnownVPD = vpdLeaf_kpa;
+            lastShellyTelemetryAt = Date.now();
             console.log(`[CLIMA MANUAL] 🎛️ Telemetría manual inyectada -> T:${tC}°C H:${rh}% VPD:${vpdLeaf_kpa} -> Evaluando reglas...`);
             await evaluateClimateAutomation(tC, rh, vpdLeaf_kpa, { forceEval: true });
         }
