@@ -511,10 +511,44 @@ export default function ClimateAutomationPanel() {
 
   // Modal Nuevo Perfil de Consignas
   const [isNewProfileOpen, setIsNewProfileOpen] = useState(false);
+  const [autoCalcNewProfileVpd, setAutoCalcNewProfileVpd] = useState(true);
   const [newProfileForm, setNewProfileForm] = useState<ProfilePreset & { name: string }>({
     ...PROFILE_PRESETS[1],
     name: 'Floración Temprana',
   });
+
+  const calcLeafVpdKpa = (tC: number, rh: number): number | null => {
+    if (!Number.isFinite(tC) || !Number.isFinite(rh)) return null;
+    const leafTemp = tC - 1.5;
+    const svpLeaf = 0.61078 * Math.exp((17.27 * leafTemp) / (leafTemp + 237.3));
+    const svpAir = 0.61078 * Math.exp((17.27 * tC) / (tC + 237.3));
+    const avpAir = svpAir * (rh / 100);
+    return Math.max(0.05, Number((svpLeaf - avpAir).toFixed(2)));
+  };
+
+  const applyVpdAutoCalc = (form: ProfilePreset & { name: string }): ProfilePreset & { name: string } => {
+    const dMin = calcLeafVpdKpa(form.day_temp_min, form.day_humidity_max);
+    const dMax = calcLeafVpdKpa(form.day_temp_max, form.day_humidity_min);
+    const nMin = calcLeafVpdKpa(form.night_temp_min, form.night_humidity_max);
+    const nMax = calcLeafVpdKpa(form.night_temp_max, form.night_humidity_min);
+    return {
+      ...form,
+      ...(dMin !== null ? { day_vpd_min: dMin } : {}),
+      ...(dMax !== null ? { day_vpd_max: Math.max(dMin ?? 0, dMax) } : {}),
+      ...(nMin !== null ? { night_vpd_min: nMin } : {}),
+      ...(nMax !== null ? { night_vpd_max: Math.max(nMin ?? 0, nMax) } : {}),
+    };
+  };
+
+  const updateNewProfileField = (patch: Partial<ProfilePreset & { name: string }>, recalculateVpd = false) => {
+    setNewProfileForm(prev => {
+      const merged = { ...prev, ...patch };
+      if (recalculateVpd && autoCalcNewProfileVpd) {
+        return applyVpdAutoCalc(merged);
+      }
+      return merged;
+    });
+  };
 
   // Modal Crear / Editar Regla Avanzada
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
@@ -2765,7 +2799,7 @@ export default function ClimateAutomationPanel() {
                   >
                     <div className="font-semibold text-emerald-400">{preset.label}</div>
                     <div className="text-[10px] text-neutral-400 mt-0.5">
-                      ☀️ {preset.day_temp_min}–{preset.day_temp_max}°C / {preset.day_humidity_min}–{preset.day_humidity_max}%
+                      ☀️ {preset.day_temp_min}–{preset.day_temp_max}°C / {preset.day_humidity_min}–{preset.day_humidity_max}% • VPD {preset.day_vpd_min}–{preset.day_vpd_max}
                     </div>
                   </button>
                 ))}
@@ -2778,90 +2812,185 @@ export default function ClimateAutomationPanel() {
                 <input
                   type="text"
                   value={newProfileForm.name}
-                  onChange={e => setNewProfileForm({ ...newProfileForm, name: e.target.value })}
+                  onChange={e => updateNewProfileField({ name: e.target.value })}
                   className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-white text-sm"
                   placeholder="Ej. Floración Carpa 2"
                 />
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-950/25 border border-emerald-800/40 rounded-lg px-3 py-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer text-emerald-200 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={autoCalcNewProfileVpd}
+                    onChange={e => {
+                      const next = e.target.checked;
+                      setAutoCalcNewProfileVpd(next);
+                      if (next) {
+                        setNewProfileForm(prev => applyVpdAutoCalc(prev));
+                      }
+                    }}
+                    className="rounded border-neutral-700 bg-neutral-900 text-emerald-500"
+                  />
+                  Auto-calcular VPD Foliar desde Temp y Humedad (Hoja -1.5°C)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setNewProfileForm(prev => applyVpdAutoCalc(prev))}
+                  className="px-2.5 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/50 text-emerald-200 text-[11px] font-semibold"
+                >
+                  Recalcular VPD ahora
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-neutral-950/60 p-4 rounded-xl border border-neutral-800">
-                <div className="space-y-2">
-                  <div className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                <div className="space-y-2.5">
+                  <div className="text-xs font-bold text-amber-400 flex items-center gap-1.5 border-b border-neutral-800 pb-1.5">
                     <Sun className="w-4 h-4" /> DÍA (Luces ON)
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={newProfileForm.day_temp_min}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, day_temp_min: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Temp Mín Día"
-                    />
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={newProfileForm.day_temp_max}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, day_temp_max: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Temp Máx Día"
-                    />
-                    <input
-                      type="number"
-                      step="1"
-                      value={newProfileForm.day_humidity_min}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, day_humidity_min: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Hum Mín Día"
-                    />
-                    <input
-                      type="number"
-                      step="1"
-                      value={newProfileForm.day_humidity_max}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, day_humidity_max: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Hum Máx Día"
-                    />
+                  <div>
+                    <label className="text-[11px] text-neutral-400 block mb-1">Temperatura (°C) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={newProfileForm.day_temp_min}
+                        onChange={e => updateNewProfileField({ day_temp_min: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={newProfileForm.day_temp_max}
+                        onChange={e => updateNewProfileField({ day_temp_max: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Máx"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-neutral-400 block mb-1">Humedad (%) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="1"
+                        value={newProfileForm.day_humidity_min}
+                        onChange={e => updateNewProfileField({ day_humidity_min: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="1"
+                        value={newProfileForm.day_humidity_max}
+                        onChange={e => updateNewProfileField({ day_humidity_max: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Máx"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-emerald-400 block mb-1">VPD Foliar (kPa) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={newProfileForm.day_vpd_min}
+                        onChange={e => {
+                          setAutoCalcNewProfileVpd(false);
+                          updateNewProfileField({ day_vpd_min: parseFloat(e.target.value) });
+                        }}
+                        className="bg-neutral-900 border border-emerald-800/60 rounded px-2 py-1 text-emerald-200 text-xs font-mono"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={newProfileForm.day_vpd_max}
+                        onChange={e => {
+                          setAutoCalcNewProfileVpd(false);
+                          updateNewProfileField({ day_vpd_max: parseFloat(e.target.value) });
+                        }}
+                        className="bg-neutral-900 border border-emerald-800/60 rounded px-2 py-1 text-emerald-200 text-xs font-mono"
+                        placeholder="Máx"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <div className="text-xs font-bold text-indigo-400 flex items-center gap-1.5">
+                <div className="space-y-2.5">
+                  <div className="text-xs font-bold text-indigo-400 flex items-center gap-1.5 border-b border-neutral-800 pb-1.5">
                     <Moon className="w-4 h-4" /> NOCHE (Luces OFF)
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={newProfileForm.night_temp_min}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, night_temp_min: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Temp Mín Noche"
-                    />
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={newProfileForm.night_temp_max}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, night_temp_max: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Temp Máx Noche"
-                    />
-                    <input
-                      type="number"
-                      step="1"
-                      value={newProfileForm.night_humidity_min}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, night_humidity_min: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Hum Mín Noche"
-                    />
-                    <input
-                      type="number"
-                      step="1"
-                      value={newProfileForm.night_humidity_max}
-                      onChange={e => setNewProfileForm({ ...newProfileForm, night_humidity_max: parseFloat(e.target.value) })}
-                      className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
-                      title="Hum Máx Noche"
-                    />
+                  <div>
+                    <label className="text-[11px] text-neutral-400 block mb-1">Temperatura (°C) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={newProfileForm.night_temp_min}
+                        onChange={e => updateNewProfileField({ night_temp_min: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={newProfileForm.night_temp_max}
+                        onChange={e => updateNewProfileField({ night_temp_max: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Máx"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-neutral-400 block mb-1">Humedad (%) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="1"
+                        value={newProfileForm.night_humidity_min}
+                        onChange={e => updateNewProfileField({ night_humidity_min: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="1"
+                        value={newProfileForm.night_humidity_max}
+                        onChange={e => updateNewProfileField({ night_humidity_max: parseFloat(e.target.value) }, true)}
+                        className="bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-white text-xs"
+                        placeholder="Máx"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-emerald-400 block mb-1">VPD Foliar (kPa) — Mín / Máx</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={newProfileForm.night_vpd_min}
+                        onChange={e => {
+                          setAutoCalcNewProfileVpd(false);
+                          updateNewProfileField({ night_vpd_min: parseFloat(e.target.value) });
+                        }}
+                        className="bg-neutral-900 border border-emerald-800/60 rounded px-2 py-1 text-emerald-200 text-xs font-mono"
+                        placeholder="Mín"
+                      />
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={newProfileForm.night_vpd_max}
+                        onChange={e => {
+                          setAutoCalcNewProfileVpd(false);
+                          updateNewProfileField({ night_vpd_max: parseFloat(e.target.value) });
+                        }}
+                        className="bg-neutral-900 border border-emerald-800/60 rounded px-2 py-1 text-emerald-200 text-xs font-mono"
+                        placeholder="Máx"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
