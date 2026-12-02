@@ -374,24 +374,62 @@ let lastShellyTelemetryAt = null;
 let lastWaterAlertAt = 0;
 let lastOfflineAlertAt = 0;
 let lastSafetyCutoffAt = 0;
+let lastVpdFanAdjustAt = 0;
 const tuyaRuntimeMeta = {
   online: null,
   offlineSince: null,
   waterFull: false,
   sensorErrors: [],
+  power: null,
   activeMode: null,
   tempSet: null,
+  windspeed: null,
+  windshakeH: null,
+  sleepingMode: null,
   lastAutoCommandAt: 0,
 };
+
+const DEFAULT_VPD_CONFIG = {
+  allowCool: true,
+  allowDry: true,
+  allowHeat: true,
+  autoFanSpeed: true,
+  swingHorizontal: false,
+  idleAction: 'off',
+  hysteresisKpa: 0.05,
+  cooldownMinutes: 5,
+};
+
+function normalizeVpdConfig(input, base = DEFAULT_VPD_CONFIG) {
+  const src = input && typeof input === 'object' ? input : {};
+  const hystRaw = Number(src.hysteresisKpa);
+  const coolRaw = Number(src.cooldownMinutes);
+  return {
+    allowCool: typeof src.allowCool === 'boolean' ? src.allowCool : base.allowCool,
+    allowDry: typeof src.allowDry === 'boolean' ? src.allowDry : base.allowDry,
+    allowHeat: typeof src.allowHeat === 'boolean' ? src.allowHeat : base.allowHeat,
+    autoFanSpeed: typeof src.autoFanSpeed === 'boolean' ? src.autoFanSpeed : base.autoFanSpeed,
+    swingHorizontal: typeof src.swingHorizontal === 'boolean' ? src.swingHorizontal : base.swingHorizontal,
+    idleAction: src.idleAction === 'fan_low' || src.idleAction === 'off' ? src.idleAction : base.idleAction,
+    hysteresisKpa: Number.isFinite(hystRaw)
+      ? Math.round(Math.max(0.01, Math.min(0.3, hystRaw)) * 100) / 100
+      : base.hysteresisKpa,
+    cooldownMinutes: Number.isFinite(coolRaw)
+      ? Math.max(1, Math.min(30, Math.round(coolRaw)))
+      : base.cooldownMinutes,
+  };
+}
 
 function defaultAutopilotControl() {
   return {
     masterMode: 'auto',
+    strategy: 'vpd_smart',
     pauseUntil: null,
     pauseReason: null,
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    vpdConfig: { ...DEFAULT_VPD_CONFIG },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
   };
@@ -416,6 +454,7 @@ function readAutopilotControl() {
       const parsed = JSON.parse(fs.readFileSync(AUTOPILOT_CONTROL_FILE, 'utf8'));
       const store = {
         masterMode: parsed.masterMode === 'paused' || parsed.masterMode === 'manual' ? parsed.masterMode : 'auto',
+        strategy: parsed.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
         pauseUntil: typeof parsed.pauseUntil === 'string' ? parsed.pauseUntil : null,
         pauseReason: parsed.pauseReason === 'user_pause' || parsed.pauseReason === 'manual_override' ? parsed.pauseReason : null,
         manualOverrideMinutes: Number.isFinite(Number(parsed.manualOverrideMinutes))
@@ -425,6 +464,7 @@ function readAutopilotControl() {
         staleSensorTimeoutMin: Number.isFinite(Number(parsed.staleSensorTimeoutMin))
           ? Math.max(0, Math.min(240, Math.round(Number(parsed.staleSensorTimeoutMin))))
           : defaults.staleSensorTimeoutMin,
+        vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
       };
@@ -449,6 +489,7 @@ function writeAutopilotControl(patch) {
   const next = {
     ...current,
     ...patch,
+    vpdConfig: patch.vpdConfig ? normalizeVpdConfig(patch.vpdConfig, current.vpdConfig) : current.vpdConfig,
     updatedAt: new Date().toISOString(),
   };
   writeAutopilotControlAtomic(next);
@@ -630,8 +671,12 @@ async function syncTuyaAcDigitalTwin() {
     tuyaRuntimeMeta.sensorErrors = [];
     if ((faultCode & 1) !== 0) tuyaRuntimeMeta.sensorErrors.push('E1');
     if ((faultCode & 2) !== 0) tuyaRuntimeMeta.sensorErrors.push('E2');
+    tuyaRuntimeMeta.power = typeof props.Power === 'boolean' ? props.Power : null;
     tuyaRuntimeMeta.activeMode = props.mode || null;
     tuyaRuntimeMeta.tempSet = typeof props.temp_set === 'number' ? props.temp_set : null;
+    tuyaRuntimeMeta.windspeed = props.windspeed || null;
+    tuyaRuntimeMeta.windshakeH = typeof props.windshakeH === 'boolean' ? props.windshakeH : null;
+    tuyaRuntimeMeta.sleepingMode = typeof props.Sleeping_mode === 'boolean' ? props.Sleeping_mode : null;
 
     if (tuyaRuntimeMeta.waterFull && Date.now() - lastTuyaWaterWarnAt > 15 * 60 * 1000) {
       lastTuyaWaterWarnAt = Date.now();
@@ -923,6 +968,456 @@ function evaluateSingleCondition(param, cond, source, manualVal, hysteresis, act
   };
 }
 
+async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, autopilotCtrl, store, now) {
+  const shellyIso = lastShellyTelemetryAt ? new Date(lastShellyTelemetryAt).toISOString() : null;
+  const saveVpdDecision = (dec) => {
+    writeAutopilotControl({
+      lastDecision: {
+        ...dec,
+        photoperiod: mode,
+        tC,
+        rh,
+        vpd: vpdLeaf,
+        deviceOnline: tuyaRuntimeMeta.online,
+        waterFull: tuyaRuntimeMeta.waterFull,
+        lastShellyAt: shellyIso,
+        evaluatedAt: new Date(now).toISOString(),
+      },
+    });
+  };
+
+  if (tuyaRuntimeMeta.waterFull) {
+    saveVpdDecision({
+      status: 'water_full',
+      headline: 'Depósito de agua lleno — Aire Portátil detenido por seguridad',
+      detail: `Shelly H&T: ${tC}°C • ${rh}% • VPD ${vpdLeaf} kPa (${mode === 'day' ? 'Día' : 'Noche'}). Vaciá el tanque para reanudar.`,
+    });
+    return;
+  }
+
+  const cfg = normalizeVpdConfig(autopilotCtrl.vpdConfig, DEFAULT_VPD_CONFIG);
+  const vMin = getProfileBound(activeProfile, mode, 'vpd', 'min') ?? (mode === 'day' ? 1.0 : 0.8);
+  const vMax = getProfileBound(activeProfile, mode, 'vpd', 'max') ?? (mode === 'day' ? 1.35 : 1.05);
+  const tMin = getProfileBound(activeProfile, mode, 'temperature', 'min') ?? (mode === 'day' ? 22 : 18);
+  const tMax = getProfileBound(activeProfile, mode, 'temperature', 'max') ?? (mode === 'day' ? 27 : 22);
+  const hMax = getProfileBound(activeProfile, mode, 'humidity', 'max') ?? (mode === 'day' ? 65 : 55);
+  const hyst = cfg.hysteresisKpa;
+  const cooldownMs = cfg.cooldownMinutes * 60 * 1000;
+
+  const eqState = store?.equipmentStates?.['Aire Portátil'];
+  const currentPowerOn = tuyaRuntimeMeta.power !== null ? tuyaRuntimeMeta.power : eqState?.powerState === 'on';
+  const currentMode = tuyaRuntimeMeta.activeMode || eqState?.activeMode || null;
+  const currentTempSet = tuyaRuntimeMeta.tempSet;
+  const currentWind = tuyaRuntimeMeta.windspeed || 'med';
+
+  const vpdErr = vpdLeaf > vMax ? vpdLeaf - vMax : vpdLeaf < vMin ? vMin - vpdLeaf : 0;
+  const tempErr = tC > tMax ? tC - tMax : tC < tMin ? tMin - tC : 0;
+  const isQuietNight = Boolean(autopilotCtrl.nightQuietMode && mode === 'night');
+  const desiredSleep = isQuietNight;
+  let desiredWind = 'med';
+  if (isQuietNight) {
+    desiredWind = 'low';
+  } else if (cfg.autoFanSpeed) {
+    if (vpdErr >= 0.35 || tempErr >= 2.5) desiredWind = 'high';
+    else if (vpdErr >= 0.15 || tempErr >= 1.2) desiredWind = 'med';
+    else desiredWind = 'low';
+  }
+  const fanLabels = { low: 'Baja', med: 'Media', high: 'Alta' };
+  const modeNote = `${mode === 'day' ? 'Día' : 'Noche'} • Obj VPD ${vMin}–${vMax} kPa • T° ${tMin}–${tMax}°C`;
+  const quietSuffix = isQuietNight ? ' (Nocturno silencioso)' : '';
+
+  const idleTarget = (status, headline, detail) => ({
+    status,
+    power: cfg.idleAction === 'fan_low',
+    mode: cfg.idleAction === 'fan_low' ? 'wind' : undefined,
+    windspeed: 'low',
+    commandName: cfg.idleAction === 'fan_low' ? 'VPD Smart: Brisa Suave' : 'VPD Smart: Apagar',
+    headline,
+    detail: detail || `${modeNote} • Actual ${tC}°C / ${rh}% / VPD ${vpdLeaf} kPa`,
+  });
+
+  let target = null;
+
+  if (tC >= tMax + 1.5 && cfg.allowCool) {
+    target = {
+      status: 'active',
+      power: true,
+      mode: 'cold',
+      temp_set: 16,
+      windspeed: desiredWind,
+      commandName: `VPD Smart: Frío Protección (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+      headline: `Protección calor: enfriando (${tC}°C > máx ${tMax}°C • VPD ${vpdLeaf} kPa)`,
+      detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+    };
+  } else if (rh >= hMax + 10 && cfg.allowDry && tC > tMin + 0.5) {
+    target = {
+      status: 'active',
+      power: true,
+      mode: 'wet',
+      windspeed: desiredWind,
+      commandName: `VPD Smart: Deshumidificar Emergencia (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+      headline: `Humedad crítica (${rh}% > ${hMax}%) — Deshumidificando`,
+      detail: `${modeNote} • VPD ${vpdLeaf} kPa • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+    };
+  } else if (vpdLeaf > vMax) {
+    if (tC <= tMin + 0.5) {
+      target = idleTarget(
+        'dry_air_warning',
+        `Aire seco con T° en mínimo (${tC}°C / ${rh}% → VPD ${vpdLeaf} kPa)`,
+        `Enfriar bajaría la T° bajo el mínimo (${tMin}°C). Activá humidificador si querés bajar el VPD.`
+      );
+    } else if (cfg.allowCool) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'cold',
+        temp_set: 16,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Frío (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD alto (${vpdLeaf} > ${vMax} kPa) — Enfriando (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        detail: `${modeNote} • Actual ${tC}°C / ${rh}%`,
+      };
+    } else {
+      target = idleTarget(
+        'idle',
+        `VPD alto (${vpdLeaf} > ${vMax} kPa) — Modo Frío desactivado`,
+        `Activá "Enfriar" en el Piloto VPD para corregir VPD alto.`
+      );
+    }
+  } else if (vpdLeaf < vMin) {
+    if (tC < tMin && cfg.allowHeat) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'hot',
+        temp_set: 31,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Calor (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD bajo + T° fría (${vpdLeaf} kPa, ${tC}°C) — Calefaccionando`,
+        detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (rh > hMax && cfg.allowDry) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'wet',
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Deshumidificar (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD bajo + Humedad alta (${rh}%, VPD ${vpdLeaf} kPa) — Deshumidificando`,
+        detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (cfg.allowDry && tC >= tMin + 1.0) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'wet',
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Deshumidificar (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD bajo (${vpdLeaf} < ${vMin} kPa) — Deshumidificando`,
+        detail: `${modeNote} • Actual ${tC}°C / ${rh}% • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (cfg.allowHeat && tC < tMax - 1.0) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'hot',
+        temp_set: 31,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Calor Suave (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD bajo (${vpdLeaf} < ${vMin} kPa) — Templando ambiente`,
+        detail: `${modeNote} • Actual ${tC}°C / ${rh}% • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (cfg.allowDry) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'wet',
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Deshumidificar (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD bajo (${vpdLeaf} < ${vMin} kPa) — Deshumidificando`,
+        detail: `${modeNote} • Actual ${tC}°C / ${rh}%`,
+      };
+    } else {
+      target = idleTarget(
+        'idle',
+        `VPD bajo (${vpdLeaf} < ${vMin} kPa) — Sin modo activo`,
+        `Activá Deshumidificar o Calefaccionar para corregir VPD bajo.`
+      );
+    }
+  } else {
+    // VPD dentro de rango óptimo: verificar límites de seguridad T° / HR y luego histéresis
+    if (tC > tMax && cfg.allowCool) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'cold',
+        temp_set: 16,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Frío Límite T° (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD OK (${vpdLeaf} kPa) pero T° sobre máx (${tC}°C > ${tMax}°C) — Enfriando`,
+        detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (tC < tMin && cfg.allowHeat) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'hot',
+        temp_set: 31,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Calor Límite T° (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD OK (${vpdLeaf} kPa) pero T° bajo mín (${tC}°C < ${tMin}°C) — Calefaccionando`,
+        detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (rh > hMax && cfg.allowDry) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'wet',
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Deshumidificar Límite HR (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `VPD OK (${vpdLeaf} kPa) pero Humedad alta (${rh}% > ${hMax}%) — Deshumidificando`,
+        detail: `${modeNote} • Turbina ${fanLabels[desiredWind]}${quietSuffix}`,
+      };
+    } else if (currentPowerOn && currentMode === 'cold' && cfg.allowCool && (vpdLeaf > vMax - hyst || tC > tMax - 0.3) && tC > tMin + 0.5) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'cold',
+        temp_set: 16,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Frío Histéresis (Turbina ${fanLabels[desiredWind]})${quietSuffix}`,
+        headline: `Completando ciclo frío hasta estabilizar VPD (${vpdLeaf} kPa → ${(vMax - hyst).toFixed(2)})`,
+        detail: `${modeNote} • Banda anti-cortociclo ±${hyst} kPa`,
+      };
+    } else if (currentPowerOn && currentMode === 'wet' && cfg.allowDry && (vpdLeaf < vMin + hyst || rh > hMax - 2) && vpdLeaf < vMax - hyst && tC > tMin + 0.5) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'wet',
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Deshumidificar Histéresis${quietSuffix}`,
+        headline: `Completando deshumidificación hasta VPD ${(vMin + hyst).toFixed(2)} kPa (Actual ${vpdLeaf})`,
+        detail: `${modeNote} • Banda anti-cortociclo ±${hyst} kPa`,
+      };
+    } else if (currentPowerOn && currentMode === 'hot' && cfg.allowHeat && (vpdLeaf < vMin + hyst || tC < tMin + 0.3) && tC < tMax - 0.5) {
+      target = {
+        status: 'active',
+        power: true,
+        mode: 'hot',
+        temp_set: 31,
+        windspeed: desiredWind,
+        commandName: `VPD Smart: Calor Histéresis${quietSuffix}`,
+        headline: `Completando templado hasta VPD ${(vMin + hyst).toFixed(2)} kPa (Actual ${vpdLeaf})`,
+        detail: `${modeNote} • Banda anti-cortociclo ±${hyst} kPa`,
+      };
+    } else {
+      target = idleTarget(
+        'in_range',
+        cfg.idleAction === 'fan_low'
+          ? `VPD óptimo (${vpdLeaf} kPa) — Brisa suave (Ventilador Bajo)`
+          : `VPD óptimo (${vpdLeaf} kPa) — Aire en reposo`,
+        `${modeNote} • Actual ${tC}°C / ${rh}%`
+      );
+    }
+  }
+
+  const lastSwitch = equipmentLastAutoSwitch['Aire Portátil'] || 0;
+  const elapsedSwitch = now - lastSwitch;
+  const cooldownRemMin = Math.max(1, Math.ceil((cooldownMs - elapsedSwitch) / 60000));
+
+  const checkOfflineGuard = () => {
+    if (tuyaRuntimeMeta.online !== false) return false;
+    saveVpdDecision({
+      status: 'offline',
+      headline: `Aire Portátil OFFLINE en SmartLife — no se pudo ejecutar "${target.commandName}"`,
+      detail: 'Verificá alimentación eléctrica o Wi-Fi del aire acondicionado portátil.',
+    });
+    const offlineElapsed = tuyaRuntimeMeta.offlineSince ? now - tuyaRuntimeMeta.offlineSince : 0;
+    if (offlineElapsed > 15 * 60 * 1000 && now - lastOfflineAlertAt > 60 * 60 * 1000) {
+      lastOfflineAlertAt = now;
+      notifyClimateWhatsApp(`📡 *ALERTA CLIMA (VPD Smart)*: El piloto necesita ejecutar *${target.commandName}* (${tC}°C / ${rh}% / VPD ${vpdLeaf} kPa), pero el *Aire Portátil* figura *OFFLINE* en SmartLife hace más de 15 min.`);
+    }
+    return true;
+  };
+
+  if (!target.power) {
+    if (!currentPowerOn) {
+      saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+      return;
+    }
+    const emergencyStop =
+      (currentMode === 'cold' && tC <= tMin + 0.3) ||
+      (currentMode === 'hot' && tC >= tMax + 0.5);
+    if (!emergencyStop && elapsedSwitch < cooldownMs) {
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Enfriando compresor — apagado en espera (${cooldownRemMin} min)`,
+        detail: `${target.headline} • Protección anti-cortociclo (${cfg.cooldownMinutes}m)`,
+      });
+      return;
+    }
+    if (checkOfflineGuard()) return;
+
+    try {
+      tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
+      await issueTuyaProperties({ Power: false }, TUYA_AC_DEVICE_ID);
+      tuyaRuntimeMeta.power = false;
+      equipmentLastAutoSwitch['Aire Portátil'] = now;
+      updateBroadlinkEquipmentState('Aire Portátil', {
+        powerState: 'off',
+        powerEffect: 'off',
+        activeCommandId: null,
+        activeCommandName: target.commandName,
+        activeMode: currentMode,
+        isSequence: false,
+        steps: undefined,
+        source: 'automation',
+        ruleName: 'VPD Smart Autopilot',
+      });
+      await insertSupabase('climate_automation_logs', {
+        event_description: `[VPD SMART] ${target.headline} (${activeProfile.name} ${mode === 'day' ? 'Día' : 'Noche'})`,
+        triggered_value: vpdLeaf,
+        mode,
+        command_name: target.commandName,
+      });
+      saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+      console.log(`[VPD SMART] 🔴 Aire Portátil APAGADO | VPD=${vpdLeaf} (${vMin}-${vMax}) | T=${tC}°C | HR=${rh}%`);
+    } catch (e) {
+      console.error('[VPD SMART] ❌ Error apagando Aire Portátil:', e.message);
+      saveVpdDecision({
+        status: 'offline',
+        headline: `Error enviando apagado Tuya: ${e.message}`,
+        detail: 'Se reintentará automáticamente en el próximo ciclo.',
+      });
+    }
+    return;
+  }
+
+  const desiredSwing = Boolean(cfg.swingHorizontal);
+  const desiredTemp = target.mode === 'cold' || target.mode === 'hot' ? target.temp_set : undefined;
+  const powerDiff = !currentPowerOn;
+  const modeDiff = currentMode !== target.mode;
+  const tempDiff = desiredTemp !== undefined && currentTempSet !== desiredTemp;
+  const windDiff = currentWind !== target.windspeed;
+  const sleepDiff = tuyaRuntimeMeta.sleepingMode !== null && tuyaRuntimeMeta.sleepingMode !== desiredSleep;
+  const swingDiff = tuyaRuntimeMeta.windshakeH !== null && tuyaRuntimeMeta.windshakeH !== desiredSwing;
+  const comfortDiff = windDiff || sleepDiff || swingDiff;
+
+  if (!powerDiff && !modeDiff && !tempDiff && !comfortDiff) {
+    saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+    return;
+  }
+
+  // Ajuste liviano solo de turbina/sleep/oscilación (no reinicia cooldown de compresor)
+  if (!powerDiff && !modeDiff && !tempDiff && comfortDiff) {
+    if (now - lastVpdFanAdjustAt < 3 * 60 * 1000) {
+      saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+      return;
+    }
+    if (checkOfflineGuard()) return;
+    const comfortProps = {};
+    if (windDiff) comfortProps.windspeed = target.windspeed;
+    if (sleepDiff) comfortProps.Sleeping_mode = desiredSleep;
+    if (swingDiff) comfortProps.windshakeH = desiredSwing;
+
+    try {
+      tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
+      await issueTuyaProperties(comfortProps, TUYA_AC_DEVICE_ID);
+      lastVpdFanAdjustAt = now;
+      tuyaRuntimeMeta.windspeed = target.windspeed;
+      tuyaRuntimeMeta.sleepingMode = desiredSleep;
+      tuyaRuntimeMeta.windshakeH = desiredSwing;
+      updateBroadlinkEquipmentState('Aire Portátil', {
+        powerState: 'on',
+        powerEffect: 'on',
+        activeCommandId: null,
+        activeCommandName: target.commandName,
+        activeMode: target.mode,
+        isSequence: false,
+        steps: undefined,
+        source: 'automation',
+        ruleName: 'VPD Smart Autopilot',
+      });
+      await insertSupabase('climate_automation_logs', {
+        event_description: `[VPD SMART] Ajuste confort (${Object.keys(comfortProps).join(', ')}) -> ${target.headline}`,
+        triggered_value: vpdLeaf,
+        mode,
+        command_name: target.commandName,
+      });
+      saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+      console.log(`[VPD SMART] 💨 Ajuste turbina/confort sin reiniciar compresor:`, comfortProps);
+    } catch (e) {
+      console.error('[VPD SMART] ❌ Error ajustando confort:', e.message);
+      saveVpdDecision({
+        status: 'offline',
+        headline: `Error ajustando turbina/confort: ${e.message}`,
+        detail: 'Se reintentará automáticamente.',
+      });
+    }
+    return;
+  }
+
+  if (elapsedSwitch < cooldownMs) {
+    saveVpdDecision({
+      status: 'cooldown',
+      headline: `Protección compresor activa — cambio en ${cooldownRemMin} min`,
+      detail: `Pendiente: ${target.headline} (Cooldown ${cfg.cooldownMinutes} min)`,
+    });
+    return;
+  }
+  if (checkOfflineGuard()) return;
+
+  const tuyaProps = {
+    Power: true,
+    mode: target.mode,
+    windspeed: target.windspeed,
+    Sleeping_mode: desiredSleep,
+    windshakeH: desiredSwing,
+  };
+  if (desiredTemp !== undefined) tuyaProps.temp_set = desiredTemp;
+
+  try {
+    tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
+    await issueTuyaProperties(tuyaProps, TUYA_AC_DEVICE_ID);
+    equipmentLastAutoSwitch['Aire Portátil'] = now;
+    lastVpdFanAdjustAt = now;
+    tuyaRuntimeMeta.power = true;
+    tuyaRuntimeMeta.activeMode = target.mode;
+    if (desiredTemp !== undefined) tuyaRuntimeMeta.tempSet = desiredTemp;
+    tuyaRuntimeMeta.windspeed = target.windspeed;
+    tuyaRuntimeMeta.sleepingMode = desiredSleep;
+    tuyaRuntimeMeta.windshakeH = desiredSwing;
+
+    updateBroadlinkEquipmentState('Aire Portátil', {
+      powerState: 'on',
+      powerEffect: 'on',
+      activeCommandId: null,
+      activeCommandName: target.commandName,
+      activeMode: target.mode,
+      isSequence: false,
+      steps: undefined,
+      source: 'automation',
+      ruleName: 'VPD Smart Autopilot',
+    });
+    await insertSupabase('climate_automation_logs', {
+      event_description: `[VPD SMART] ${target.headline} (${activeProfile.name} ${mode === 'day' ? 'Día' : 'Noche'})`,
+      triggered_value: vpdLeaf,
+      mode,
+      command_name: target.commandName,
+    });
+    saveVpdDecision({ status: target.status, headline: target.headline, detail: target.detail });
+    console.log(`[VPD SMART] 🟢 Comando Tuya ejecutado: ${target.commandName} | VPD=${vpdLeaf} (${vMin}-${vMax}) | T=${tC}°C | HR=${rh}%`);
+  } catch (e) {
+    console.error(`[VPD SMART] ❌ Error ejecutando "${target.commandName}":`, e.message);
+    equipmentLastAutoSwitch['Aire Portátil'] = now - cooldownMs + 60000;
+    saveVpdDecision({
+      status: 'offline',
+      headline: `Error ejecutando "${target.commandName}": ${e.message}`,
+      detail: 'Se reintentará automáticamente en 60s.',
+    });
+  }
+}
+
 async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
   const now = Date.now();
   if (!options.forceEval && now - lastAutomationEval < 10000) return; // Debounce mínimo 10s
@@ -980,8 +1475,12 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
       });
     }
 
+    if (!isTuyaHeld && autopilotCtrl.strategy === 'vpd_smart') {
+      await evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, autopilotCtrl, store, now);
+    }
+
     if (activeRules.length === 0) {
-      if (!isTuyaHeld) {
+      if (!isTuyaHeld && autopilotCtrl.strategy !== 'vpd_smart') {
         writeAutopilotControl({
           lastDecision: {
             status: 'idle',
@@ -1012,7 +1511,7 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
       const { equipment, powerEffect } = parseBroadlinkCommandMeta(matchedCmd);
       const isTuyaTarget = equipment === 'Aire Portátil' || matchedCmd.hex_code?.startsWith('TUYA:');
 
-      if (isTuyaTarget && isTuyaHeld) {
+      if (isTuyaTarget && (isTuyaHeld || autopilotCtrl.strategy === 'vpd_smart')) {
         continue;
       }
 
@@ -1276,7 +1775,7 @@ async function evaluateClimateAutomation(tC, rh, vpdLeaf, options = {}) {
       });
     }
 
-    if (!isTuyaHeld) {
+    if (!isTuyaHeld && autopilotCtrl.strategy !== 'vpd_smart') {
       if (!tuyaDecision) {
         const acState = readBroadlinkEquipmentStore().equipmentStates['Aire Portátil'];
         if (acState?.powerState === 'on') {

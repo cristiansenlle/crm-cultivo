@@ -38,7 +38,18 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import TuyaAcPanel from './TuyaAcPanel';
-import type { AutopilotControlStore } from '@/lib/iot/autopilotControl';
+import type { AutopilotControlStore, VpdSmartConfig } from '@/lib/iot/autopilotControl';
+
+const DEFAULT_VPD_SMART_CONFIG: VpdSmartConfig = {
+  allowCool: true,
+  allowDry: true,
+  allowHeat: true,
+  autoFanSpeed: true,
+  swingHorizontal: false,
+  idleAction: 'off',
+  hysteresisKpa: 0.05,
+  cooldownMinutes: 5,
+};
 import {
   parseCommandMeta,
   EquipmentRuntimeState,
@@ -481,15 +492,18 @@ export default function ClimateAutomationPanel() {
   const [savingAutopilot, setSavingAutopilot] = useState(false);
   const [autopilotControl, setAutopilotControl] = useState<AutopilotControlStore>({
     masterMode: 'auto',
+    strategy: 'vpd_smart',
     pauseUntil: null,
     pauseReason: null,
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
     lastDecision: null,
     updatedAt: '',
   });
   const [savingControl, setSavingControl] = useState(false);
+  const [showVpdAdvanced, setShowVpdAdvanced] = useState(false);
   const [expandedSlots, setExpandedSlots] = useState<Record<AutopilotSlotKey, boolean>>({
     cool: false,
     heat: false,
@@ -575,7 +589,11 @@ export default function ClimateAutomationPanel() {
           setAutopilotState(hydrateAutopilotFromServer(fetchedRules, fetchedCmds).state);
         }
         if (data.autopilotControl) {
-          setAutopilotControl(data.autopilotControl);
+          setAutopilotControl({
+            ...data.autopilotControl,
+            strategy: data.autopilotControl.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
+            vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG, ...(data.autopilotControl.vpdConfig || {}) },
+          });
         }
         if (!advancedInitDone.current) {
           advancedInitDone.current = true;
@@ -830,7 +848,11 @@ export default function ClimateAutomationPanel() {
       });
       const data = await res.json();
       if (data.success && data.autopilotControl) {
-        setAutopilotControl(data.autopilotControl);
+        setAutopilotControl({
+          ...data.autopilotControl,
+          strategy: data.autopilotControl.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
+          vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG, ...(data.autopilotControl.vpdConfig || {}) },
+        });
         setNowTickMs(Date.now());
         if (toastText) {
           setStatusMsg(toastText);
@@ -844,6 +866,16 @@ export default function ClimateAutomationPanel() {
     } finally {
       setSavingControl(false);
     }
+  };
+
+  const updateVpdConfigField = (patch: Partial<VpdSmartConfig>, toastText?: string) => {
+    const nextCfg: VpdSmartConfig = {
+      ...DEFAULT_VPD_SMART_CONFIG,
+      ...(autopilotControl.vpdConfig || {}),
+      ...patch,
+    };
+    setAutopilotControl(prev => ({ ...prev, vpdConfig: nextCfg }));
+    handleSetAutopilotControl({ vpdConfig: nextCfg }, toastText);
   };
 
   const scheduleAutopilotAutoSave = () => {
@@ -1359,7 +1391,9 @@ export default function ClimateAutomationPanel() {
           ? Math.max(1, Math.ceil((pauseUntilMs - nowTickMs) / 60000))
           : 0;
         const dec = autopilotControl.lastDecision;
+        const isVpdSmart = autopilotControl.strategy !== 'classic_rules';
         const needSafetyP4Alert =
+          !isVpdSmart &&
           !autopilotState.slots.off.enabled &&
           ((autopilotState.slots.cool.enabled && autopilotState.slots.cool.thermostatMode === 'shelly_master') ||
             (autopilotState.slots.heat.enabled && autopilotState.slots.heat.thermostatMode === 'shelly_master'));
@@ -1367,6 +1401,8 @@ export default function ClimateAutomationPanel() {
         const decColorClass =
           dec?.status === 'offline' || dec?.status === 'safety_cutoff' || dec?.status === 'water_full'
             ? 'bg-red-950/50 border-red-700/60 text-red-200'
+            : dec?.status === 'dry_air_warning'
+            ? 'bg-amber-950/50 border-amber-600/60 text-amber-200'
             : dec?.status === 'cooldown' || dec?.status === 'paused' || dec?.status === 'manual'
             ? 'bg-amber-950/40 border-amber-700/50 text-amber-200'
             : dec?.status === 'active'
@@ -2008,17 +2044,33 @@ export default function ClimateAutomationPanel() {
           Number(activeProfile.night_humidity_max)
         );
         const fanLabelMap: Record<string, string> = { low: 'Baja', med: 'Media', high: 'Alta', keep: 'Sin cambio' };
+        const isVpdSmart = autopilotControl.strategy !== 'classic_rules';
+        const vpdCfg = { ...DEFAULT_VPD_SMART_CONFIG, ...(autopilotControl.vpdConfig || {}) };
+        const curPhotoperiod: 'day' | 'night' = isLightOn ? 'day' : 'night';
+        const vMinTarget = Number(activeProfile[`${curPhotoperiod}_vpd_min`] ?? (isLightOn ? 1.0 : 0.8));
+        const vMaxTarget = Number(activeProfile[`${curPhotoperiod}_vpd_max`] ?? (isLightOn ? 1.35 : 1.05));
+        const tMinTarget = Number(activeProfile[`${curPhotoperiod}_temp_min`] ?? (isLightOn ? 22 : 18));
+        const tMaxTarget = Number(activeProfile[`${curPhotoperiod}_temp_max`] ?? (isLightOn ? 27 : 22));
+        const hMaxTarget = Number(activeProfile[`${curPhotoperiod}_humidity_max`] ?? (isLightOn ? 65 : 55));
+        const liveVpd = typeof latestTelemetry?.vpd_leaf_kpa === 'number' ? latestTelemetry.vpd_leaf_kpa : null;
+        const liveTemp = typeof latestTelemetry?.temperature_c === 'number' ? latestTelemetry.temperature_c : null;
+        const liveRh = typeof latestTelemetry?.humidity_percent === 'number' ? latestTelemetry.humidity_percent : null;
+        const activeCapabilitiesCount = [vpdCfg.allowCool, vpdCfg.allowDry, vpdCfg.allowHeat, vpdCfg.autoFanSpeed].filter(Boolean).length;
 
         return (
           <div className="bg-neutral-900 border border-cyan-900/40 rounded-xl p-6 shadow-xl space-y-5">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
               <div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h3 className="text-xl font-bold text-white flex items-center gap-2">
                     <Wifi className="w-5 h-5 text-cyan-400" />
-                    Piloto Automático 4-en-1: Aire Portátil (Shelly H&amp;T → Tuya Wi-Fi)
+                    Piloto Automático: Aire Portátil (Shelly H&amp;T → Tuya Wi-Fi)
                   </h3>
-                  {managedRuleIds.size > 0 ? (
+                  {isVpdSmart ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/70 text-emerald-300 border border-emerald-700/60">
+                      🌿 Cerebro VPD Activo ({activeCapabilitiesCount}/4 funciones)
+                    </span>
+                  ) : managedRuleIds.size > 0 ? (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/60 text-emerald-300 border border-emerald-700/50">
                       🟢 Sincronizado con Consignas ({autopilotActiveCount}/4 modos activos)
                     </span>
@@ -2027,28 +2079,431 @@ export default function ClimateAutomationPanel() {
                       Pendiente de activar — Guardá para vincular al Shelly H&amp;T
                     </span>
                   )}
-                  {autoSaveStatus === 'pending' && (
+                  {!isVpdSmart && autoSaveStatus === 'pending' && (
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-950/50 text-amber-300 border border-amber-700/40">
                       Guardando cambios...
                     </span>
                   )}
-                  {autoSaveStatus === 'saving' && (
+                  {!isVpdSmart && autoSaveStatus === 'saving' && (
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-cyan-950/60 text-cyan-300 border border-cyan-700/40 inline-flex items-center gap-1">
                       <Loader2 className="w-3 h-3 animate-spin" /> Auto-guardando...
                     </span>
                   )}
-                  {autoSaveStatus === 'saved' && (
+                  {!isVpdSmart && autoSaveStatus === 'saved' && (
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-300 border border-emerald-700/40">
                       ✓ Guardado automático
                     </span>
                   )}
                 </div>
                 <p className="text-sm text-neutral-400 mt-1">
-                  Cada lectura del <strong className="text-emerald-300">Shelly H&amp;T</strong> evalúa en orden (<strong className="text-cyan-300">P1 Frío → P2 Calor → P3 Deshum → P4 Apagar</strong>). Podés pausar o editar cualquier parámetro con guardado automático.
+                  {isVpdSmart ? (
+                    <>
+                      Monitorea el <strong className="text-emerald-300">VPD Foliar</strong> del Shelly H&amp;T y coordina{' '}
+                      <strong className="text-cyan-300">Frío, Deshumidificar, Calor y Turbina</strong> automáticamente según tu consigna. Guardado instantáneo en 1 clic.
+                    </>
+                  ) : (
+                    <>
+                      Cada lectura del <strong className="text-emerald-300">Shelly H&amp;T</strong> evalúa en orden (
+                      <strong className="text-cyan-300">P1 Frío → P2 Calor → P3 Deshum → P4 Apagar</strong>). Podés pausar o editar cualquier parámetro con guardado automático.
+                    </>
+                  )}
                 </p>
+              </div>
+
+              {/* SELECTOR DE ESTRATEGIA EN 1 CLIC */}
+              <div className="inline-flex items-center p-1 rounded-xl bg-neutral-950 border border-neutral-800 shrink-0 self-start xl:self-center">
+                <button
+                  type="button"
+                  disabled={savingControl}
+                  onClick={() =>
+                    handleSetAutopilotControl(
+                      { strategy: 'vpd_smart' },
+                      'Piloto cambiado a Modo Inteligente por VPD.'
+                    )
+                  }
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    isVpdSmart
+                      ? 'bg-emerald-600/25 border border-emerald-500/70 text-emerald-200 shadow-sm'
+                      : 'text-neutral-400 hover:text-white border border-transparent'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Inteligente por VPD
+                </button>
+                <button
+                  type="button"
+                  disabled={savingControl}
+                  onClick={() =>
+                    handleSetAutopilotControl(
+                      { strategy: 'classic_rules' },
+                      'Piloto cambiado a Reglas Clásicas P1–P4.'
+                    )
+                  }
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    !isVpdSmart
+                      ? 'bg-cyan-600/25 border border-cyan-500/70 text-cyan-200 shadow-sm'
+                      : 'text-neutral-400 hover:text-white border border-transparent'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  Reglas P1–P4
+                </button>
               </div>
             </div>
 
+            {isVpdSmart ? (
+              <div className="space-y-4">
+                {/* 1. RESUMEN OBJETIVO VPD EN VIVO */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="bg-neutral-950/80 border border-emerald-900/40 rounded-xl p-3.5">
+                    <div className="text-[11px] text-neutral-400 flex items-center justify-between">
+                      <span>Objetivo Consigna ({isLightOn ? '☀️ Día' : '🌙 Noche'})</span>
+                      <span className="text-emerald-400 font-semibold">{activeProfile.name}</span>
+                    </div>
+                    <div className="text-xl font-bold text-emerald-300 font-mono mt-1">
+                      {vMinTarget} – {vMaxTarget} <span className="text-xs font-normal text-neutral-400">kPa VPD</span>
+                    </div>
+                    <div className="text-[11px] text-neutral-500 mt-1">
+                      Límites seguridad: {tMinTarget}–{tMaxTarget}°C • HR ≤ {hMaxTarget}%
+                    </div>
+                  </div>
+
+                  <div className="bg-neutral-950/80 border border-neutral-800 rounded-xl p-3.5">
+                    <div className="text-[11px] text-neutral-400 flex items-center justify-between">
+                      <span>Lectura Shelly H&amp;T</span>
+                      {liveVpd !== null && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            liveVpd > vMaxTarget
+                              ? 'bg-cyan-950 text-cyan-300 border border-cyan-700/50'
+                              : liveVpd < vMinTarget
+                              ? 'bg-blue-950 text-blue-300 border border-blue-700/50'
+                              : 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
+                          }`}
+                        >
+                          {liveVpd > vMaxTarget ? 'VPD Alto' : liveVpd < vMinTarget ? 'VPD Bajo' : 'VPD Óptimo'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xl font-bold text-white font-mono mt-1">
+                      {liveVpd !== null ? `${liveVpd.toFixed(2)} kPa` : '--'}
+                    </div>
+                    <div className="text-[11px] text-neutral-400 mt-1 font-mono">
+                      {liveTemp !== null ? `${liveTemp.toFixed(1)}°C` : '--'} • {liveRh !== null ? `${liveRh.toFixed(0)}% HR` : '--'}
+                    </div>
+                  </div>
+
+                  <div className="bg-neutral-950/80 border border-neutral-800 rounded-xl p-3.5 text-[11px] space-y-1">
+                    <div className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">
+                      Acción automática según VPD
+                    </div>
+                    <div className="text-cyan-300 flex items-center justify-between">
+                      <span>↗ VPD Alto (&gt; {vMaxTarget}):</span>
+                      <span className="font-semibold">
+                        {vpdCfg.allowCool ? `Enfriar (si T° > ${(tMinTarget + 0.5).toFixed(1)}°)` : 'Frío off'}
+                      </span>
+                    </div>
+                    <div className="text-blue-300 flex items-center justify-between">
+                      <span>↘ VPD Bajo (&lt; {vMinTarget}):</span>
+                      <span className="font-semibold">
+                        {vpdCfg.allowDry && vpdCfg.allowHeat
+                          ? 'Deshum / Calor'
+                          : vpdCfg.allowDry
+                          ? 'Deshumidificar'
+                          : vpdCfg.allowHeat
+                          ? 'Calefaccionar'
+                          : 'Sin acción'}
+                      </span>
+                    </div>
+                    <div className="text-emerald-300 flex items-center justify-between">
+                      <span>✓ VPD Óptimo:</span>
+                      <span className="font-semibold">
+                        {vpdCfg.idleAction === 'fan_low' ? 'Brisa Suave (Low)' : 'Aire en Reposo'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2. 4 INTERRUPTORES INTUITIVOS DE CAPACIDADES */}
+                <div>
+                  <div className="text-xs font-bold uppercase tracking-wider text-neutral-400 mb-2">
+                    Funciones permitidas al Aire Portátil (clic para activar/pausar)
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {(
+                      [
+                        {
+                          key: 'allowCool' as const,
+                          enabled: vpdCfg.allowCool,
+                          icon: Snowflake,
+                          title: 'Enfriar si el VPD sube',
+                          desc: `Baja temperatura y VPD (solo si T° > ${(tMinTarget + 0.5).toFixed(1)}°C para no resecar de más).`,
+                          activeCard: 'border-cyan-600/60 bg-cyan-950/20',
+                          iconColor: 'text-cyan-400',
+                        },
+                        {
+                          key: 'allowDry' as const,
+                          enabled: vpdCfg.allowDry,
+                          icon: Droplets,
+                          title: 'Deshumidificar si el VPD baja',
+                          desc: `Extrae humedad para subir el VPD o cuando la HR supera ${hMaxTarget}%.`,
+                          activeCard: 'border-blue-600/60 bg-blue-950/20',
+                          iconColor: 'text-blue-400',
+                        },
+                        {
+                          key: 'allowHeat' as const,
+                          enabled: vpdCfg.allowHeat,
+                          icon: Flame,
+                          title: 'Calefaccionar si hace frío',
+                          desc: `Evita VPD bajo y frío nocturno cuando T° cae bajo ${tMinTarget}°C.`,
+                          activeCard: 'border-orange-600/60 bg-orange-950/20',
+                          iconColor: 'text-orange-400',
+                        },
+                        {
+                          key: 'autoFanSpeed' as const,
+                          enabled: vpdCfg.autoFanSpeed,
+                          icon: Wind,
+                          title: 'Turbina automática por desvío',
+                          desc: 'Escala entre Baja / Media / Alta según qué tan lejos esté el VPD.',
+                          activeCard: 'border-emerald-600/60 bg-emerald-950/20',
+                          iconColor: 'text-emerald-400',
+                        },
+                      ] as const
+                    ).map(item => {
+                      const ItemIcon = item.icon;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          disabled={savingControl}
+                          onClick={() =>
+                            updateVpdConfigField(
+                              { [item.key]: !item.enabled },
+                              `${item.title}: ${!item.enabled ? 'ACTIVADO' : 'pausado'}.`
+                            )
+                          }
+                          className={`text-left rounded-xl border p-3.5 transition-all flex items-start justify-between gap-3 ${
+                            item.enabled
+                              ? item.activeCard
+                              : 'border-neutral-800 bg-neutral-950/60 opacity-65 hover:opacity-90'
+                          }`}
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="w-9 h-9 rounded-lg bg-neutral-900 border border-neutral-800 flex items-center justify-center shrink-0 mt-0.5">
+                              <ItemIcon className={`w-4 h-4 ${item.enabled ? item.iconColor : 'text-neutral-500'}`} />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-white">{item.title}</div>
+                              <p className="text-[11px] text-neutral-400 mt-0.5 leading-snug">{item.desc}</p>
+                            </div>
+                          </div>
+                          <span
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${
+                              item.enabled
+                                ? 'bg-emerald-950/80 border-emerald-600/60 text-emerald-300'
+                                : 'bg-neutral-900 border-neutral-700 text-neutral-400'
+                            }`}
+                          >
+                            {item.enabled ? 'ACTIVO' : 'PAUSADO'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 3. CONFORT Y COMPORTAMIENTO EN RANGO (1 CLIC) */}
+                <div className="bg-neutral-950/70 border border-neutral-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs text-neutral-400 font-semibold mr-1">
+                      Al alcanzar VPD óptimo:
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        updateVpdConfigField(
+                          { idleAction: 'off' },
+                          'Al estabilizar VPD, el aire se apagará.'
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all flex items-center gap-1.5 ${
+                        vpdCfg.idleAction === 'off'
+                          ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      <Power className="w-3.5 h-3.5" />
+                      Apagar aire
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        updateVpdConfigField(
+                          { idleAction: 'fan_low' },
+                          'Al estabilizar VPD, quedará en Brisa Suave (Ventilador Bajo).'
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all flex items-center gap-1.5 ${
+                        vpdCfg.idleAction === 'fan_low'
+                          ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      <Wind className="w-3.5 h-3.5" />
+                      Brisa suave (Ventilador Bajo)
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        updateVpdConfigField(
+                          { swingHorizontal: !vpdCfg.swingHorizontal },
+                          !vpdCfg.swingHorizontal ? 'Oscilación horizontal activada.' : 'Oscilación horizontal desactivada.'
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 transition-all ${
+                        vpdCfg.swingHorizontal
+                          ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      <MoveHorizontal className="w-3.5 h-3.5" />
+                      Oscilación: <strong>{vpdCfg.swingHorizontal ? 'ON' : 'OFF'}</strong>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={savingControl}
+                      onClick={() =>
+                        handleSetAutopilotControl(
+                          { nightQuietMode: !autopilotControl.nightQuietMode },
+                          !autopilotControl.nightQuietMode
+                            ? 'Modo Nocturno Silencioso activado (Vel. Baja + Sleep ON de Noche).'
+                            : 'Modo Nocturno Silencioso desactivado.'
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 transition-all ${
+                        autopilotControl.nightQuietMode
+                          ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      <Moon className="w-3.5 h-3.5" />
+                      Nocturno Silencioso: <strong>{autopilotControl.nightQuietMode ? 'ON' : 'OFF'}</strong>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4. AJUSTES FINOS & PROTECCIONES (COLAPSABLE) */}
+                <div className="border border-neutral-800 rounded-xl bg-neutral-950/50 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowVpdAdvanced(prev => !prev)}
+                    className="w-full px-4 py-2.5 flex items-center justify-between text-xs text-neutral-300 hover:text-white hover:bg-neutral-900/50 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 font-semibold">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-neutral-400" />
+                      Ajustes Finos &amp; Protecciones
+                      <span className="text-[11px] font-normal text-neutral-500 hidden sm:inline">
+                        (Histéresis ±{vpdCfg.hysteresisKpa} kPa • Compresor {vpdCfg.cooldownMinutes}m • Override{' '}
+                        {autopilotControl.manualOverrideMinutes}m • Watchdog {autopilotControl.staleSensorTimeoutMin}m)
+                      </span>
+                    </span>
+                    {showVpdAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  </button>
+
+                  {showVpdAdvanced && (
+                    <div className="p-4 pt-2 border-t border-neutral-800/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                      <div>
+                        <label className="text-[11px] text-neutral-400 block mb-1">Histéresis VPD (± kPa)</label>
+                        <select
+                          value={vpdCfg.hysteresisKpa}
+                          disabled={savingControl}
+                          onChange={e =>
+                            updateVpdConfigField(
+                              { hysteresisKpa: parseFloat(e.target.value) },
+                              'Banda anti-cortociclo VPD actualizada.'
+                            )
+                          }
+                          className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                        >
+                          <option value={0.03}>± 0.03 kPa (Preciso)</option>
+                          <option value={0.05}>± 0.05 kPa (Rec.)</option>
+                          <option value={0.08}>± 0.08 kPa (Suave)</option>
+                          <option value={0.12}>± 0.12 kPa (Ahorro)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] text-neutral-400 block mb-1">Protección compresor</label>
+                        <select
+                          value={vpdCfg.cooldownMinutes}
+                          disabled={savingControl}
+                          onChange={e =>
+                            updateVpdConfigField(
+                              { cooldownMinutes: parseInt(e.target.value, 10) },
+                              'Cooldown del compresor actualizado.'
+                            )
+                          }
+                          className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                        >
+                          <option value={3}>Mínimo 3 min</option>
+                          <option value={5}>Mínimo 5 min (Rec.)</option>
+                          <option value={8}>Mínimo 8 min</option>
+                          <option value={10}>Mínimo 10 min</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] text-neutral-400 block mb-1">Respeto a Control Manual</label>
+                        <select
+                          value={autopilotControl.manualOverrideMinutes}
+                          disabled={savingControl}
+                          onChange={e =>
+                            handleSetAutopilotControl(
+                              { manualOverrideMinutes: parseInt(e.target.value, 10) },
+                              'Tiempo de respeto manual actualizado.'
+                            )
+                          }
+                          className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                        >
+                          <option value={0}>Desactivado</option>
+                          <option value={15}>Pausar 15 min</option>
+                          <option value={30}>Pausar 30 min (Rec.)</option>
+                          <option value={60}>Pausar 60 min</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] text-neutral-400 block mb-1">Watchdog Shelly H&amp;T</label>
+                        <select
+                          value={autopilotControl.staleSensorTimeoutMin}
+                          disabled={savingControl}
+                          onChange={e =>
+                            handleSetAutopilotControl(
+                              { staleSensorTimeoutMin: parseInt(e.target.value, 10) },
+                              'Watchdog anti-congelamiento actualizado.'
+                            )
+                          }
+                          className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
+                        >
+                          <option value={0}>Desactivado</option>
+                          <option value={30}>Apagar tras 30 min sin señal</option>
+                          <option value={40}>Apagar tras 40 min (Rec.)</option>
+                          <option value={60}>Apagar tras 60 min sin señal</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {(
                 [
@@ -2490,6 +2945,8 @@ export default function ClimateAutomationPanel() {
                 </div>
               </div>
             </div>
+              </>
+            )}
           </div>
         );
       })()}

@@ -3,9 +3,12 @@ import os from 'os';
 import path from 'path';
 
 export type AutopilotMasterMode = 'auto' | 'paused' | 'manual';
+export type AutopilotStrategy = 'vpd_smart' | 'classic_rules';
+export type VpdIdleAction = 'off' | 'fan_low';
 export type AutopilotDecisionStatus =
   | 'active'
   | 'in_range'
+  | 'dry_air_warning'
   | 'cooldown'
   | 'paused'
   | 'manual'
@@ -13,6 +16,17 @@ export type AutopilotDecisionStatus =
   | 'safety_cutoff'
   | 'water_full'
   | 'idle';
+
+export interface VpdSmartConfig {
+  allowCool: boolean;
+  allowDry: boolean;
+  allowHeat: boolean;
+  autoFanSpeed: boolean;
+  swingHorizontal: boolean;
+  idleAction: VpdIdleAction;
+  hysteresisKpa: number;
+  cooldownMinutes: number;
+}
 
 export interface AutopilotDecision {
   status: AutopilotDecisionStatus;
@@ -31,13 +45,49 @@ export interface AutopilotDecision {
 
 export interface AutopilotControlStore {
   masterMode: AutopilotMasterMode;
+  strategy: AutopilotStrategy;
   pauseUntil: string | null;
   pauseReason: 'user_pause' | 'manual_override' | null;
   manualOverrideMinutes: number;
   nightQuietMode: boolean;
   staleSensorTimeoutMin: number;
+  vpdConfig: VpdSmartConfig;
   lastDecision: AutopilotDecision | null;
   updatedAt: string;
+}
+
+export const DEFAULT_VPD_SMART_CONFIG: VpdSmartConfig = {
+  allowCool: true,
+  allowDry: true,
+  allowHeat: true,
+  autoFanSpeed: true,
+  swingHorizontal: false,
+  idleAction: 'off',
+  hysteresisKpa: 0.05,
+  cooldownMinutes: 5,
+};
+
+export function normalizeVpdConfig(
+  input?: Partial<VpdSmartConfig> | null,
+  base: VpdSmartConfig = DEFAULT_VPD_SMART_CONFIG
+): VpdSmartConfig {
+  const src = input && typeof input === 'object' ? input : {};
+  const hystRaw = Number(src.hysteresisKpa);
+  const coolRaw = Number(src.cooldownMinutes);
+  return {
+    allowCool: typeof src.allowCool === 'boolean' ? src.allowCool : base.allowCool,
+    allowDry: typeof src.allowDry === 'boolean' ? src.allowDry : base.allowDry,
+    allowHeat: typeof src.allowHeat === 'boolean' ? src.allowHeat : base.allowHeat,
+    autoFanSpeed: typeof src.autoFanSpeed === 'boolean' ? src.autoFanSpeed : base.autoFanSpeed,
+    swingHorizontal: typeof src.swingHorizontal === 'boolean' ? src.swingHorizontal : base.swingHorizontal,
+    idleAction: src.idleAction === 'fan_low' || src.idleAction === 'off' ? src.idleAction : base.idleAction,
+    hysteresisKpa: Number.isFinite(hystRaw)
+      ? Math.round(Math.max(0.01, Math.min(0.3, hystRaw)) * 100) / 100
+      : base.hysteresisKpa,
+    cooldownMinutes: Number.isFinite(coolRaw)
+      ? Math.max(1, Math.min(30, Math.round(coolRaw)))
+      : base.cooldownMinutes,
+  };
 }
 
 export const AUTOPILOT_CONTROL_FILE =
@@ -48,11 +98,13 @@ export const AUTOPILOT_CONTROL_FILE =
 function buildDefaults(): AutopilotControlStore {
   return {
     masterMode: 'auto',
+    strategy: 'vpd_smart',
     pauseUntil: null,
     pauseReason: null,
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
   };
@@ -80,6 +132,7 @@ export function readAutopilotControl(): AutopilotControlStore {
       const store: AutopilotControlStore = {
         masterMode:
           parsed.masterMode === 'paused' || parsed.masterMode === 'manual' ? parsed.masterMode : 'auto',
+        strategy: parsed.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
         pauseUntil: typeof parsed.pauseUntil === 'string' ? parsed.pauseUntil : null,
         pauseReason:
           parsed.pauseReason === 'user_pause' || parsed.pauseReason === 'manual_override'
@@ -92,6 +145,7 @@ export function readAutopilotControl(): AutopilotControlStore {
         staleSensorTimeoutMin: Number.isFinite(Number(parsed.staleSensorTimeoutMin))
           ? Math.max(0, Math.min(240, Math.round(Number(parsed.staleSensorTimeoutMin))))
           : defaults.staleSensorTimeoutMin,
+        vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
       };
@@ -113,12 +167,13 @@ export function readAutopilotControl(): AutopilotControlStore {
 }
 
 export function updateAutopilotControl(
-  patch: Partial<AutopilotControlStore>
+  patch: Partial<Omit<AutopilotControlStore, 'vpdConfig'>> & { vpdConfig?: Partial<VpdSmartConfig> }
 ): AutopilotControlStore {
   const current = readAutopilotControl();
   const next: AutopilotControlStore = {
     ...current,
     ...patch,
+    vpdConfig: patch.vpdConfig ? normalizeVpdConfig(patch.vpdConfig, current.vpdConfig) : current.vpdConfig,
     updatedAt: new Date().toISOString(),
   };
   writeStoreAtomic(next);

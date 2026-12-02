@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { sanitizeTuyaProperties } from '@/lib/iot/tuyaClient';
-import { readAutopilotControl, updateAutopilotControl } from '@/lib/iot/autopilotControl';
+import { normalizeVpdConfig, readAutopilotControl, updateAutopilotControl } from '@/lib/iot/autopilotControl';
 
 export const dynamic = 'force-dynamic';
 
@@ -225,6 +225,24 @@ export async function POST(req: Request) {
       }
       if (body.staleSensorTimeoutMin !== undefined && Number.isFinite(Number(body.staleSensorTimeoutMin))) {
         patch.staleSensorTimeoutMin = Math.max(0, Math.min(240, Math.round(Number(body.staleSensorTimeoutMin))));
+      }
+      if (body.strategy === 'vpd_smart' || body.strategy === 'classic_rules') {
+        patch.strategy = body.strategy;
+        if (body.masterMode === undefined) {
+          patch.lastDecision = {
+            ...(current.lastDecision || {}),
+            status: 'idle',
+            headline:
+              body.strategy === 'vpd_smart'
+                ? 'Modo Inteligente por VPD activado — esperando próxima lectura Shelly H&T'
+                : 'Modo Reglas Clásicas P1–P4 activado — esperando próxima lectura Shelly H&T',
+            detail: null,
+            evaluatedAt: new Date().toISOString(),
+          };
+        }
+      }
+      if (body.vpdConfig && typeof body.vpdConfig === 'object') {
+        patch.vpdConfig = normalizeVpdConfig(body.vpdConfig, current.vpdConfig);
       }
 
       if (body.masterMode === 'auto') {
