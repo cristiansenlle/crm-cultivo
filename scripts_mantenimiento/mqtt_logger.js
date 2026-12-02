@@ -257,26 +257,101 @@ function publishCameraLightState(shellyId, isOn) {
   }
 }
 
+const SHELLY_SWITCHES_RUNTIME_FILE = '/opt/crm-cannabis-next/shelly_switches_runtime.json';
+const DEFAULT_PHOTOPERIOD_SHELLY_ID = 'shellyplus1-8813bf9f8878';
+const KNOWN_SHELLY_SWITCH_IDS = [
+  'shellyplus1-8813bf9f8878',
+  'shellyplus1-8813bf9fc354',
+  'shelly1g4-a085e3b53e7c',
+];
+let shellySwitchRuntime = {};
+let shellyPollTimer = null;
+
+try {
+  if (fs.existsSync(SHELLY_SWITCHES_RUNTIME_FILE)) {
+    const parsedRt = JSON.parse(fs.readFileSync(SHELLY_SWITCHES_RUNTIME_FILE, 'utf8'));
+    if (parsedRt && typeof parsedRt === 'object' && !Array.isArray(parsedRt)) {
+      shellySwitchRuntime = parsedRt;
+    }
+  }
+} catch (e) {}
+
+function writeShellySwitchesRuntimeAtomic() {
+  try {
+    const dir = path.dirname(SHELLY_SWITCHES_RUNTIME_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${SHELLY_SWITCHES_RUNTIME_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(shellySwitchRuntime, null, 2), 'utf8');
+    fs.renameSync(tmp, SHELLY_SWITCHES_RUNTIME_FILE);
+  } catch (e) {
+    console.warn('[SHELLY RT] Error escribiendo runtime:', e.message);
+  }
+}
+
+function saveShellySwitchRuntime(deviceId, patch = {}) {
+  if (!deviceId || deviceId.startsWith('shellyht')) return;
+  const prev = shellySwitchRuntime[deviceId];
+  const nowIso = new Date().toISOString();
+  shellySwitchRuntime[deviceId] = {
+    deviceId,
+    name: typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim() : prev?.name || deviceNames[deviceId] || null,
+    online: typeof patch.online === 'boolean' ? patch.online : Boolean(prev?.online),
+    output: typeof patch.output === 'boolean' ? patch.output : prev?.output ?? null,
+    lastSeenAt: typeof patch.lastSeenAt === 'string' ? patch.lastSeenAt : prev?.lastSeenAt || null,
+    updatedAt: nowIso,
+  };
+  writeShellySwitchesRuntimeAtomic();
+}
+
+function pollAllShellySwitches(extraIds = []) {
+  const ctrl = readAutopilotControl();
+  const camCfg = getCameraShellyConfig();
+  const idSet = new Set([
+    ...KNOWN_SHELLY_SWITCH_IDS,
+    ctrl.photoperiodShellyId || DEFAULT_PHOTOPERIOD_SHELLY_ID,
+    camCfg.linked_shelly_device_id,
+    ...Object.keys(shellySwitchRuntime),
+    ...Object.keys(deviceNames),
+    ...(Array.isArray(extraIds) ? extraIds : []),
+  ]);
+  const nowMs = Date.now();
+  let dirty = false;
+
+  for (const id of idSet) {
+    if (!id || typeof id !== 'string' || !id.startsWith('shelly') || id.startsWith('shellyht')) continue;
+    const prev = shellySwitchRuntime[id];
+    const lastMs = prev?.lastSeenAt ? new Date(prev.lastSeenAt).getTime() : 0;
+    if (prev && prev.online && (!lastMs || nowMs - lastMs > 150000)) {
+      shellySwitchRuntime[id] = { ...prev, online: false, updatedAt: new Date(nowMs).toISOString() };
+      dirty = true;
+    }
+    client.publish(`${id}/rpc`, JSON.stringify({ id: 998, src: 'logger_rpc', method: 'Switch.GetStatus', params: { id: 0 } }));
+    client.publish(`${id}/rpc`, JSON.stringify({ id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo' }));
+  }
+
+  if (dirty) writeShellySwitchesRuntimeAtomic();
+}
+
 async function initPhotoperiodState() {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/device_logs?source=eq.mqtt_logger&order=created_at.desc&limit=10`, {
+    const ctrl = readAutopilotControl();
+    const assignedId = ctrl.photoperiodShellyId || DEFAULT_PHOTOPERIOD_SHELLY_ID;
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/device_logs?source=eq.mqtt_logger&device_ip=eq.${encodeURIComponent(assignedId)}&order=created_at.desc&limit=5`, {
       headers: { 'apikey': SUPABASE_ANON_KEY, 'Authorization': `Bearer ${SUPABASE_ANON_KEY}` }
     });
     if (res.ok) {
       const logs = await res.json();
-      const camCfg = getCameraShellyConfig();
-      const lightLog = logs?.find(l => l.device_ip === camCfg.linked_shelly_device_id && (l.event === 'on' || l.event === 'off'))
-                    || logs?.find(l => l.event === 'on' || l.event === 'off');
+      const lightLog = logs?.find(l => l.event === 'on' || l.event === 'off');
       if (lightLog) {
         isLightOn = lightLog.event === 'on';
-        console.log(`[CLIMA AUTO] 💡 Fotoperiodo inicial recuperado de BD: ${isLightOn ? 'DÍA (Luces ON)' : 'NOCHE (Luces OFF)'}`);
+        console.log(`[CLIMA AUTO] 💡 Fotoperiodo inicial recuperado de BD (${assignedId}): ${isLightOn ? 'DÍA (Luces ON)' : 'NOCHE (Luces OFF)'}`);
       }
     }
   } catch (e) {
     console.error("[CLIMA AUTO] Error al recuperar fotoperiodo inicial:", e.message);
   }
 }
-initPhotoperiodState();
+setImmediate(() => initPhotoperiodState());
 
 const BROADLINK_EQUIPMENT_STATE_FILE = '/tmp/broadlink_equipment_state.json';
 
@@ -429,6 +504,8 @@ function defaultAutopilotControl() {
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    photoperiodShellyId: DEFAULT_PHOTOPERIOD_SHELLY_ID,
+    photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_CONFIG },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
@@ -464,6 +541,14 @@ function readAutopilotControl() {
         staleSensorTimeoutMin: Number.isFinite(Number(parsed.staleSensorTimeoutMin))
           ? Math.max(0, Math.min(240, Math.round(Number(parsed.staleSensorTimeoutMin))))
           : defaults.staleSensorTimeoutMin,
+        photoperiodShellyId:
+          typeof parsed.photoperiodShellyId === 'string' && parsed.photoperiodShellyId.trim().length > 0
+            ? parsed.photoperiodShellyId.trim()
+            : defaults.photoperiodShellyId,
+        photoperiodShellyName:
+          typeof parsed.photoperiodShellyName === 'string' && parsed.photoperiodShellyName.trim().length > 0
+            ? parsed.photoperiodShellyName.trim()
+            : null,
         vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
@@ -1883,17 +1968,13 @@ client.on('connect', () => {
   client.subscribe(['cultivo/camera/heartbeat', 'cultivo/camera/events', 'cultivo/camera/commands'], (err) => {
     if (!err) console.log("Suscrito a topics Cámara Cenital (heartbeat, events, commands).");
   });
-  client.subscribe(['+/status/temperature:0', '+/status/humidity:0', 'cultivo/climate/manual_telemetry'], (err) => {
-    if (!err) console.log("Suscrito a status incremental Shelly H&T y telemetría manual.");
+  client.subscribe(['+/status/temperature:0', '+/status/humidity:0', 'cultivo/climate/manual_telemetry', 'cultivo/climate/photoperiod_recheck'], (err) => {
+    if (!err) console.log("Suscrito a status incremental Shelly H&T, telemetría manual y recheck fotoperiodo.");
   });
-  
-  client.publish('shellyplus1-8813bf9f8878/rpc', JSON.stringify({id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo'}));
-  client.publish('shellyplus1-8813bf9fc354/rpc', JSON.stringify({id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo'}));
-  client.publish('shelly1g4-a085e3b53e7c/rpc', JSON.stringify({id: 999, src: 'logger_rpc', method: 'Shelly.GetDeviceInfo'}));
 
-  // Consultar estado físico actual del relé (Switch.GetStatus) para sincronizar cámara y fotoperiodo
-  const camCfg = getCameraShellyConfig();
-  client.publish(`${camCfg.linked_shelly_device_id}/rpc`, JSON.stringify({id: 998, src: 'logger_rpc', method: 'Switch.GetStatus', params: {id: 0}}));
+  pollAllShellySwitches();
+  if (shellyPollTimer) clearInterval(shellyPollTimer);
+  shellyPollTimer = setInterval(() => pollAllShellySwitches(), 60000);
 });
 
 client.on('error', (err) => console.error("MQTT Error:", err));
@@ -2203,22 +2284,57 @@ client.on('message', async (topic, message) => {
         return;
     }
 
+    if (topic === 'cultivo/climate/photoperiod_recheck') {
+        const extraId = typeof payload?.deviceId === 'string' ? [payload.deviceId] : [];
+        console.log('[CLIMA AUTO] 🔄 Recheck físico de interruptores Shelly solicitado:', extraId[0] || 'asignado');
+        pollAllShellySwitches(extraId);
+        return;
+    }
+
     if (topic === 'logger_rpc/rpc' && payload.id === 998 && payload.result) {
         const deviceId = payload.src;
-        const camCfg = getCameraShellyConfig();
-        if (deviceId === camCfg.linked_shelly_device_id && typeof payload.result.output === 'boolean') {
-            isLightOn = payload.result.output;
-            publishCameraLightState(deviceId, isLightOn);
-            console.log(`[VISION AUTO] 💡 Estado físico en vivo del Shelly vinculado (${deviceId}): ${isLightOn ? 'ENCENDIDO (Captura Habilitada)' : 'APAGADO (Pausa Nocturna)'}`);
+        if (typeof payload.result.output === 'boolean') {
+            const nowIso = new Date().toISOString();
+            saveShellySwitchRuntime(deviceId, {
+                name: deviceNames[deviceId] || null,
+                online: true,
+                output: payload.result.output,
+                lastSeenAt: nowIso,
+            });
+
+            const ctrl = readAutopilotControl();
+            if (deviceId === ctrl.photoperiodShellyId) {
+                const prevMode = isLightOn;
+                isLightOn = payload.result.output;
+                console.log(`[CLIMA AUTO] 💡 Estado físico en vivo del Shelly asignado (${deviceId}): ${isLightOn ? 'DÍA (Luces ON)' : 'NOCHE (Luces OFF)'}`);
+                if (prevMode !== isLightOn && lastKnownTC !== null && lastKnownRH !== null && lastKnownVPD !== null) {
+                    evaluateClimateAutomation(lastKnownTC, lastKnownRH, lastKnownVPD, { forceEval: true });
+                }
+            }
+
+            const camCfg = getCameraShellyConfig();
+            if (deviceId === camCfg.linked_shelly_device_id) {
+                publishCameraLightState(deviceId, payload.result.output);
+                console.log(`[VISION AUTO] 💡 Estado físico en vivo del Shelly vinculado (${deviceId}): ${payload.result.output ? 'ENCENDIDO (Captura Habilitada)' : 'APAGADO (Pausa Nocturna)'}`);
+            }
         }
         return;
     }
 
     if (topic === 'logger_rpc/rpc' && payload.id === 999 && payload.result) {
         const name = payload.result.name || (payload.result.device && payload.result.device.name) || (payload.result.sys && payload.result.sys.device && payload.result.sys.device.name);
-        const deviceId = payload.src; 
+        const deviceId = payload.src;
         if (name && deviceId) {
             deviceNames[deviceId] = name;
+            saveShellySwitchRuntime(deviceId, {
+                name,
+                online: true,
+                lastSeenAt: new Date().toISOString(),
+            });
+            const ctrl = readAutopilotControl();
+            if (deviceId === ctrl.photoperiodShellyId && ctrl.photoperiodShellyName !== name) {
+                writeAutopilotControl({ photoperiodShellyName: name });
+            }
             console.log(`[Cache] Nombre actualizado: ${deviceId} -> ${name}`);
         }
         return;
@@ -2248,25 +2364,27 @@ client.on('message', async (topic, message) => {
             if (typeof state.output === 'boolean') {
                 const eventStr = state.output ? 'on' : 'off';
                 console.log(`[${new Date().toISOString()}] Evento detectado: ${deviceId} -> ${eventStr}`);
+                saveShellySwitchRuntime(deviceId, {
+                    name: deviceNames[deviceId] || null,
+                    online: true,
+                    output: state.output,
+                    lastSeenAt: new Date().toISOString(),
+                });
                 const { error } = await insertSupabase('device_logs', { device_ip: deviceId, event: eventStr, source: 'mqtt_logger' });
                 if (error) console.error("Error al guardar en Supabase:", error.message);
 
-                // Detectar cambio de fotoperiodo y vinculación con Cámara Cenital
+                // Detectar cambio de fotoperiodo estricto por Shelly asignado y vinculación con Cámara Cenital
                 const camCfg = getCameraShellyConfig();
-                const devName = (deviceNames[deviceId] || '').toLowerCase();
                 const isLinkedCameraShelly = deviceId === camCfg.linked_shelly_device_id;
-                const isLightDevice = isLinkedCameraShelly ||
-                                      devName.includes('luz') || devName.includes('iluminac') ||
-                                      deviceId === 'shellyplus1-8813bf9f8878' ||
-                                      deviceId === 'shellyplus1-8813bf9fc354';
+                const assignedClimateShelly = readAutopilotControl().photoperiodShellyId;
 
-                if (isLightDevice) {
+                if (deviceId === assignedClimateShelly) {
                     const prevMode = isLightOn;
                     isLightOn = state.output;
                     console.log(`[CLIMA AUTO] 💡 Fotoperiodo actualizado: ${isLightOn ? 'DÍA (Luces ON)' : 'NOCHE (Luces OFF)'} por ${deviceId} (${deviceNames[deviceId] || 'Shelly'})`);
 
                     if (prevMode !== isLightOn && lastKnownTC !== null && lastKnownRH !== null && lastKnownVPD !== null) {
-                        evaluateClimateAutomation(lastKnownTC, lastKnownRH, lastKnownVPD);
+                        evaluateClimateAutomation(lastKnownTC, lastKnownRH, lastKnownVPD, { forceEval: true });
                     }
                 }
 

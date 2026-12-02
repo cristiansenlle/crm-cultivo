@@ -43,6 +43,17 @@ export interface AutopilotDecision {
   evaluatedAt: string;
 }
 
+export const DEFAULT_PHOTOPERIOD_SHELLY_ID = 'shellyplus1-8813bf9f8878';
+
+export interface ShellySwitchRuntime {
+  deviceId: string;
+  name: string | null;
+  online: boolean;
+  output: boolean | null;
+  lastSeenAt: string | null;
+  updatedAt: string;
+}
+
 export interface AutopilotControlStore {
   masterMode: AutopilotMasterMode;
   strategy: AutopilotStrategy;
@@ -51,6 +62,8 @@ export interface AutopilotControlStore {
   manualOverrideMinutes: number;
   nightQuietMode: boolean;
   staleSensorTimeoutMin: number;
+  photoperiodShellyId: string;
+  photoperiodShellyName: string | null;
   vpdConfig: VpdSmartConfig;
   lastDecision: AutopilotDecision | null;
   updatedAt: string;
@@ -95,6 +108,11 @@ export const AUTOPILOT_CONTROL_FILE =
     ? path.join(os.tmpdir(), 'autopilot_control.json')
     : '/opt/crm-cannabis-next/autopilot_control.json';
 
+export const SHELLY_SWITCHES_RUNTIME_FILE =
+  process.platform === 'win32'
+    ? path.join(os.tmpdir(), 'shelly_switches_runtime.json')
+    : '/opt/crm-cannabis-next/shelly_switches_runtime.json';
+
 function buildDefaults(): AutopilotControlStore {
   return {
     masterMode: 'auto',
@@ -104,24 +122,30 @@ function buildDefaults(): AutopilotControlStore {
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    photoperiodShellyId: DEFAULT_PHOTOPERIOD_SHELLY_ID,
+    photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
   };
 }
 
-function writeStoreAtomic(store: AutopilotControlStore): void {
+function writeJsonAtomic(filePath: string, data: unknown): void {
   try {
-    const dir = path.dirname(AUTOPILOT_CONTROL_FILE);
+    const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmp = `${AUTOPILOT_CONTROL_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, AUTOPILOT_CONTROL_FILE);
+    const tmp = `${filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
   } catch (e) {
     // Ignore FS errors on read-only environments
   }
+}
+
+function writeStoreAtomic(store: AutopilotControlStore): void {
+  writeJsonAtomic(AUTOPILOT_CONTROL_FILE, store);
 }
 
 export function readAutopilotControl(): AutopilotControlStore {
@@ -145,6 +169,14 @@ export function readAutopilotControl(): AutopilotControlStore {
         staleSensorTimeoutMin: Number.isFinite(Number(parsed.staleSensorTimeoutMin))
           ? Math.max(0, Math.min(240, Math.round(Number(parsed.staleSensorTimeoutMin))))
           : defaults.staleSensorTimeoutMin,
+        photoperiodShellyId:
+          typeof parsed.photoperiodShellyId === 'string' && parsed.photoperiodShellyId.trim().length > 0
+            ? parsed.photoperiodShellyId.trim()
+            : defaults.photoperiodShellyId,
+        photoperiodShellyName:
+          typeof parsed.photoperiodShellyName === 'string' && parsed.photoperiodShellyName.trim().length > 0
+            ? parsed.photoperiodShellyName.trim()
+            : null,
         vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
@@ -198,4 +230,34 @@ export function triggerManualOverrideHold(reasonDetail?: string): AutopilotContr
     });
   }
   return current;
+}
+
+export function readShellySwitchesRuntime(): Record<string, ShellySwitchRuntime> {
+  try {
+    if (fs.existsSync(SHELLY_SWITCHES_RUNTIME_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SHELLY_SWITCHES_RUNTIME_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, ShellySwitchRuntime>;
+      }
+    }
+  } catch (e) {}
+  return {};
+}
+
+export function upsertShellySwitchRuntime(
+  entry: Partial<ShellySwitchRuntime> & { deviceId: string }
+): Record<string, ShellySwitchRuntime> {
+  const map = readShellySwitchesRuntime();
+  const prev = map[entry.deviceId];
+  const nowIso = new Date().toISOString();
+  map[entry.deviceId] = {
+    deviceId: entry.deviceId,
+    name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : prev?.name ?? null,
+    online: typeof entry.online === 'boolean' ? entry.online : prev?.online ?? false,
+    output: typeof entry.output === 'boolean' ? entry.output : prev?.output ?? null,
+    lastSeenAt: typeof entry.lastSeenAt === 'string' ? entry.lastSeenAt : prev?.lastSeenAt ?? null,
+    updatedAt: nowIso,
+  };
+  writeJsonAtomic(SHELLY_SWITCHES_RUNTIME_FILE, map);
+  return map;
 }

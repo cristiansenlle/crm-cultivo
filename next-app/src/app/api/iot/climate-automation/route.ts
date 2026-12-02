@@ -1,7 +1,17 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import mqtt from 'mqtt';
+import { ShellyAPI } from '@/lib/shelly_api';
 import { sanitizeTuyaProperties } from '@/lib/iot/tuyaClient';
-import { normalizeVpdConfig, readAutopilotControl, updateAutopilotControl } from '@/lib/iot/autopilotControl';
+import {
+  DEFAULT_PHOTOPERIOD_SHELLY_ID,
+  normalizeVpdConfig,
+  readAutopilotControl,
+  readShellySwitchesRuntime,
+  updateAutopilotControl,
+  upsertShellySwitchRuntime,
+  type ShellySwitchRuntime,
+} from '@/lib/iot/autopilotControl';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,6 +20,180 @@ const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PU
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 const TUYA_EQUIPMENT = 'Aire Portátil';
+
+const KNOWN_SHELLY_SWITCHES = [
+  { deviceId: 'shellyplus1-8813bf9f8878', name: 'Luz carpa 2', type: 'shelly_1plus' },
+  { deviceId: 'shellyplus1-8813bf9fc354', name: 'Shelly Relé 1', type: 'shelly_1plus' },
+  { deviceId: 'shelly1g4-a085e3b53e7c', name: 'Nuevo Shelly (Carpa 2)', type: 'shelly1g4' },
+];
+
+export interface ShellySwitchOption {
+  deviceId: string;
+  name: string;
+  type: string;
+  online: boolean;
+  output: boolean | null;
+  lastSeenAt: string | null;
+}
+
+function isShellySwitchId(deviceId: unknown, type?: unknown): deviceId is string {
+  if (typeof deviceId !== 'string') return false;
+  const id = deviceId.trim();
+  if (!id.startsWith('shelly') || id.startsWith('shellyht')) return false;
+  if (type === 'shellyhtg3') return false;
+  return true;
+}
+
+function buildShellySwitchesList(
+  dbDevices: any[],
+  runtimeMap: Record<string, ShellySwitchRuntime>,
+  assignedId: string
+): ShellySwitchOption[] {
+  const byId = new Map<string, { name: string; type: string }>();
+
+  for (const item of KNOWN_SHELLY_SWITCHES) {
+    byId.set(item.deviceId, { name: item.name, type: item.type });
+  }
+  for (const dev of dbDevices || []) {
+    if (isShellySwitchId(dev?.device_id, dev?.type)) {
+      const prev = byId.get(dev.device_id);
+      byId.set(dev.device_id, {
+        name: dev.name || prev?.name || dev.device_id,
+        type: dev.type || prev?.type || 'shelly_1plus',
+      });
+    }
+  }
+  for (const [id, rt] of Object.entries(runtimeMap || {})) {
+    if (isShellySwitchId(id)) {
+      const prev = byId.get(id);
+      byId.set(id, {
+        name: rt?.name || prev?.name || id,
+        type: prev?.type || 'shelly_switch',
+      });
+    }
+  }
+  if (assignedId && !byId.has(assignedId)) {
+    byId.set(assignedId, { name: assignedId, type: 'shelly_switch' });
+  }
+
+  const nowMs = Date.now();
+  const list: ShellySwitchOption[] = [];
+
+  for (const [deviceId, meta] of byId.entries()) {
+    const rt = runtimeMap?.[deviceId];
+    const lastMs = rt?.lastSeenAt ? new Date(rt.lastSeenAt).getTime() : 0;
+    const online = Boolean(rt?.online && lastMs > 0 && nowMs - lastMs < 180_000);
+    const name = rt?.name || meta.name || deviceId;
+    list.push({
+      deviceId,
+      name,
+      type: meta.type,
+      online,
+      output: rt?.output ?? null,
+      lastSeenAt: rt?.lastSeenAt ?? null,
+    });
+  }
+
+  const getRank = (s: ShellySwitchOption) => {
+    if (s.online && s.output === true) return 0;
+    if (s.online && s.output === false) return 1;
+    if (s.online) return 2;
+    return 3;
+  };
+
+  return list.sort((a, b) => {
+    const rDiff = getRank(a) - getRank(b);
+    if (rDiff !== 0) return rDiff;
+    if (a.deviceId === assignedId && b.deviceId !== assignedId) return -1;
+    if (b.deviceId === assignedId && a.deviceId !== assignedId) return 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function resolvePhotoperiodState(
+  assignedId: string,
+  assignedName: string | null,
+  shellySwitches: ShellySwitchOption[],
+  latestLog: any
+) {
+  const assignedSwitch = shellySwitches.find(s => s.deviceId === assignedId);
+  let isLightOn = true;
+  let source: 'shelly_live' | 'device_logs' | 'fallback' = 'fallback';
+
+  if (assignedSwitch?.online && typeof assignedSwitch.output === 'boolean') {
+    isLightOn = assignedSwitch.output;
+    source = 'shelly_live';
+  } else if (latestLog && (latestLog.event === 'on' || latestLog.event === 'off')) {
+    isLightOn = latestLog.event === 'on';
+    source = 'device_logs';
+  }
+
+  return {
+    isLightOn,
+    photoperiodInfo: {
+      deviceId: assignedId,
+      name: assignedSwitch?.name || assignedName || assignedId,
+      online: Boolean(assignedSwitch?.online),
+      output: assignedSwitch?.output ?? null,
+      isLightOn,
+      source,
+      lastSeenAt: assignedSwitch?.lastSeenAt || latestLog?.created_at || null,
+    },
+  };
+}
+
+async function probeShellySwitchLive(deviceId: string): Promise<{ online: boolean; output: boolean | null; name: string | null }> {
+  const shelly = new ShellyAPI(deviceId);
+  try {
+    const status: any = await shelly.getStatus();
+    const info: any = await shelly.getDeviceInfo().catch(() => null);
+    const output = typeof status?.['switch:0']?.output === 'boolean' ? status['switch:0'].output : null;
+    const name = info?.name || info?.device?.name || null;
+    const nowIso = new Date().toISOString();
+    upsertShellySwitchRuntime({
+      deviceId,
+      name: name ?? undefined,
+      online: true,
+      output: output ?? undefined,
+      lastSeenAt: nowIso,
+    });
+    return { online: true, output, name };
+  } catch {
+    const map = upsertShellySwitchRuntime({
+      deviceId,
+      online: false,
+    });
+    const entry = map[deviceId];
+    return { online: false, output: entry?.output ?? null, name: entry?.name ?? null };
+  }
+}
+
+async function notifyMqttPhotoperiodRecheck(deviceId: string): Promise<void> {
+  const broker = process.env.NODE_ENV === 'production' ? 'mqtt://127.0.0.1:1883' : 'mqtt://109.199.99.126:1883';
+  await new Promise<void>(resolve => {
+    let settled = false;
+    const client = mqtt.connect(broker, { connectTimeout: 1500, reconnectPeriod: 0 });
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.end(true);
+      } catch {}
+      resolve();
+    };
+    const timer = setTimeout(done, 1500);
+    client.on('connect', () => {
+      client.publish('cultivo/climate/photoperiod_recheck', JSON.stringify({ deviceId }), () => {
+        clearTimeout(timer);
+        done();
+      });
+    });
+    client.on('error', () => {
+      clearTimeout(timer);
+      done();
+    });
+  });
+}
 
 type AutopilotSlotKey = 'cool' | 'heat' | 'dry' | 'off';
 
@@ -100,6 +284,9 @@ function buildAutopilotSlotPayload(slot: AutopilotSlotKey, cfg: any) {
 // GET: Obtiene perfiles, reglas, comandos disponibles y logs recientes
 export async function GET() {
   try {
+    const autopilotControl = readAutopilotControl();
+    const assignedShellyId = autopilotControl.photoperiodShellyId || DEFAULT_PHOTOPERIOD_SHELLY_ID;
+
     const [profilesRes, rulesRes, commandsRes, logsRes, telemetryRes, devicesRes, deviceLogsRes] = await Promise.all([
       supabase.from('climate_profiles').select('*').order('created_at', { ascending: true }),
       supabase
@@ -111,11 +298,24 @@ export async function GET() {
       supabase.from('climate_automation_logs').select('*').order('created_at', { ascending: false }).limit(20),
       supabase.from('daily_telemetry').select('*').order('created_at', { ascending: false }).limit(1),
       supabase.from('core_iot_devices').select('*'),
-      supabase.from('device_logs').select('*').eq('source', 'mqtt_logger').order('created_at', { ascending: false }).limit(5),
+      supabase
+        .from('device_logs')
+        .select('*')
+        .eq('source', 'mqtt_logger')
+        .eq('device_ip', assignedShellyId)
+        .order('created_at', { ascending: false })
+        .limit(5),
     ]);
 
     const latestLightLog = (deviceLogsRes.data || []).find(l => l.event === 'on' || l.event === 'off') || deviceLogsRes.data?.[0];
-    const isLightOn = latestLightLog ? latestLightLog.event === 'on' : true;
+    const runtimeMap = readShellySwitchesRuntime();
+    const shellySwitches = buildShellySwitchesList(devicesRes.data || [], runtimeMap, assignedShellyId);
+    const { isLightOn, photoperiodInfo } = resolvePhotoperiodState(
+      assignedShellyId,
+      autopilotControl.photoperiodShellyName,
+      shellySwitches,
+      latestLightLog
+    );
 
     return NextResponse.json({
       success: true,
@@ -126,7 +326,9 @@ export async function GET() {
       latestTelemetry: telemetryRes.data?.[0] || null,
       devices: devicesRes.data || [],
       isLightOn,
-      autopilotControl: readAutopilotControl(),
+      shellySwitches,
+      photoperiodInfo,
+      autopilotControl,
     });
   } catch (error: any) {
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -245,6 +447,15 @@ export async function POST(req: Request) {
         patch.vpdConfig = normalizeVpdConfig(body.vpdConfig, current.vpdConfig);
       }
 
+      let nextShellyId: string | null = null;
+      if (typeof body.photoperiodShellyId === 'string' && body.photoperiodShellyId.trim().length > 0) {
+        const trimmedShellyId = body.photoperiodShellyId.trim();
+        nextShellyId = trimmedShellyId;
+        const probed = await probeShellySwitchLive(trimmedShellyId);
+        patch.photoperiodShellyId = trimmedShellyId;
+        patch.photoperiodShellyName = probed.name || current.photoperiodShellyName || null;
+      }
+
       if (body.masterMode === 'auto') {
         patch.masterMode = 'auto';
         patch.pauseUntil = null;
@@ -282,7 +493,72 @@ export async function POST(req: Request) {
       }
 
       const autopilotControl = updateAutopilotControl(patch);
+
+      if (nextShellyId) {
+        await notifyMqttPhotoperiodRecheck(nextShellyId);
+        const [devicesRes, deviceLogsRes] = await Promise.all([
+          supabase.from('core_iot_devices').select('*'),
+          supabase
+            .from('device_logs')
+            .select('*')
+            .eq('source', 'mqtt_logger')
+            .eq('device_ip', nextShellyId)
+            .order('created_at', { ascending: false })
+            .limit(5),
+        ]);
+        const latestLightLog = (deviceLogsRes.data || []).find(l => l.event === 'on' || l.event === 'off') || deviceLogsRes.data?.[0];
+        const shellySwitches = buildShellySwitchesList(devicesRes.data || [], readShellySwitchesRuntime(), nextShellyId);
+        const { isLightOn, photoperiodInfo } = resolvePhotoperiodState(
+          nextShellyId,
+          autopilotControl.photoperiodShellyName,
+          shellySwitches,
+          latestLightLog
+        );
+        return NextResponse.json({ success: true, autopilotControl, isLightOn, photoperiodInfo, shellySwitches });
+      }
+
       return NextResponse.json({ success: true, autopilotControl });
+    }
+
+    if (action === 'refresh_photoperiod_shelly') {
+      const autopilotControl = readAutopilotControl();
+      const assignedId = autopilotControl.photoperiodShellyId || DEFAULT_PHOTOPERIOD_SHELLY_ID;
+      const [devicesRes, deviceLogsRes] = await Promise.all([
+        supabase.from('core_iot_devices').select('*'),
+        supabase
+          .from('device_logs')
+          .select('*')
+          .eq('source', 'mqtt_logger')
+          .eq('device_ip', assignedId)
+          .order('created_at', { ascending: false })
+          .limit(5),
+      ]);
+
+      const initialList = buildShellySwitchesList(devicesRes.data || [], readShellySwitchesRuntime(), assignedId);
+      const probedList = await Promise.all(initialList.map(s => probeShellySwitchLive(s.deviceId)));
+      const assignedIdx = initialList.findIndex(s => s.deviceId === assignedId);
+      let updatedControl = autopilotControl;
+      if (assignedIdx >= 0 && probedList[assignedIdx]?.name && probedList[assignedIdx].name !== autopilotControl.photoperiodShellyName) {
+        updatedControl = updateAutopilotControl({ photoperiodShellyName: probedList[assignedIdx].name });
+      }
+
+      await notifyMqttPhotoperiodRecheck(assignedId);
+      const shellySwitches = buildShellySwitchesList(devicesRes.data || [], readShellySwitchesRuntime(), assignedId);
+      const latestLightLog = (deviceLogsRes.data || []).find(l => l.event === 'on' || l.event === 'off') || deviceLogsRes.data?.[0];
+      const { isLightOn, photoperiodInfo } = resolvePhotoperiodState(
+        assignedId,
+        updatedControl.photoperiodShellyName,
+        shellySwitches,
+        latestLightLog
+      );
+
+      return NextResponse.json({
+        success: true,
+        isLightOn,
+        photoperiodInfo,
+        shellySwitches,
+        autopilotControl: updatedControl,
+      });
     }
 
     if (action === 'sync_tuya_autopilot') {

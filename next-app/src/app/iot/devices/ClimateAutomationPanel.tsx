@@ -498,12 +498,27 @@ export default function ClimateAutomationPanel() {
     manualOverrideMinutes: 30,
     nightQuietMode: false,
     staleSensorTimeoutMin: 40,
+    photoperiodShellyId: 'shellyplus1-8813bf9f8878',
+    photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
     lastDecision: null,
     updatedAt: '',
   });
   const [savingControl, setSavingControl] = useState(false);
   const [showVpdAdvanced, setShowVpdAdvanced] = useState(false);
+  const [shellySwitches, setShellySwitches] = useState<
+    Array<{ deviceId: string; name: string; type: string; online: boolean; output: boolean | null; lastSeenAt: string | null }>
+  >([]);
+  const [photoperiodInfo, setPhotoperiodInfo] = useState<{
+    deviceId: string;
+    name: string;
+    online: boolean;
+    output: boolean | null;
+    isLightOn: boolean;
+    source: string;
+    lastSeenAt: string | null;
+  } | null>(null);
+  const [refreshingPhotoperiod, setRefreshingPhotoperiod] = useState(false);
   const [expandedSlots, setExpandedSlots] = useState<Record<AutopilotSlotKey, boolean>>({
     cool: false,
     heat: false,
@@ -592,8 +607,16 @@ export default function ClimateAutomationPanel() {
           setAutopilotControl({
             ...data.autopilotControl,
             strategy: data.autopilotControl.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
+            photoperiodShellyId: data.autopilotControl.photoperiodShellyId || 'shellyplus1-8813bf9f8878',
+            photoperiodShellyName: data.autopilotControl.photoperiodShellyName ?? null,
             vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG, ...(data.autopilotControl.vpdConfig || {}) },
           });
+        }
+        if (Array.isArray(data.shellySwitches)) {
+          setShellySwitches(data.shellySwitches);
+        }
+        if (data.photoperiodInfo) {
+          setPhotoperiodInfo(data.photoperiodInfo);
         }
         if (!advancedInitDone.current) {
           advancedInitDone.current = true;
@@ -838,6 +861,21 @@ export default function ClimateAutomationPanel() {
     setIsRuleModalOpen(true);
   };
 
+  const applyServerControlFields = (data: any) => {
+    if (data.autopilotControl) {
+      setAutopilotControl({
+        ...data.autopilotControl,
+        strategy: data.autopilotControl.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
+        photoperiodShellyId: data.autopilotControl.photoperiodShellyId || 'shellyplus1-8813bf9f8878',
+        photoperiodShellyName: data.autopilotControl.photoperiodShellyName ?? null,
+        vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG, ...(data.autopilotControl.vpdConfig || {}) },
+      });
+    }
+    if (typeof data.isLightOn === 'boolean') setIsLightOn(data.isLightOn);
+    if (Array.isArray(data.shellySwitches)) setShellySwitches(data.shellySwitches);
+    if (data.photoperiodInfo) setPhotoperiodInfo(data.photoperiodInfo);
+  };
+
   const handleSetAutopilotControl = async (payload: Record<string, any>, toastText?: string) => {
     setSavingControl(true);
     try {
@@ -848,11 +886,7 @@ export default function ClimateAutomationPanel() {
       });
       const data = await res.json();
       if (data.success && data.autopilotControl) {
-        setAutopilotControl({
-          ...data.autopilotControl,
-          strategy: data.autopilotControl.strategy === 'classic_rules' ? 'classic_rules' : 'vpd_smart',
-          vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG, ...(data.autopilotControl.vpdConfig || {}) },
-        });
+        applyServerControlFields(data);
         setNowTickMs(Date.now());
         if (toastText) {
           setStatusMsg(toastText);
@@ -865,6 +899,33 @@ export default function ClimateAutomationPanel() {
       alert(e.message || 'Error de red en control maestro.');
     } finally {
       setSavingControl(false);
+    }
+  };
+
+  const handleRefreshPhotoperiodShelly = async () => {
+    setRefreshingPhotoperiod(true);
+    try {
+      const res = await fetch('/api/iot/climate-automation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'refresh_photoperiod_shelly' }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        applyServerControlFields(data);
+        const info = data.photoperiodInfo;
+        const msg = info?.online
+          ? `Shelly "${info.name}" verificado en vivo: ${info.output ? 'ENCENDIDO (DÍA)' : 'APAGADO (NOCHE)'}.`
+          : `Shelly "${info?.name || 'asignado'}" no respondió por MQTT en este momento.`;
+        setStatusMsg(msg);
+        setTimeout(() => setStatusMsg(''), 4000);
+      } else {
+        alert(data.error || 'No se pudo consultar el Shelly.');
+      }
+    } catch (e: any) {
+      alert(e.message || 'Error de red consultando interruptores Shelly.');
+    } finally {
+      setRefreshingPhotoperiod(false);
     }
   };
 
@@ -1291,32 +1352,87 @@ export default function ClimateAutomationPanel() {
       {/* HEADER DE ESTADO EN VIVO */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         {/* FOTOPERIODO SHELLY */}
-        <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 flex items-center justify-between shadow-lg">
-          <div>
-            <span className="text-xs font-semibold text-neutral-400 uppercase tracking-wider block">Fotoperiodo (Shelly)</span>
-            <div className="flex items-center gap-2 mt-1">
-              {isLightOn ? (
-                <>
-                  <Sun className="w-5 h-5 text-amber-400 animate-pulse" />
-                  <span className="text-lg font-bold text-white">DÍA (Luces ON)</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-5 h-5 text-indigo-400 animate-pulse" />
-                  <span className="text-lg font-bold text-white">NOCHE (Luces OFF)</span>
-                </>
-              )}
+        <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 flex flex-col justify-between gap-2.5 shadow-lg">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-neutral-400 uppercase tracking-wider">Fotoperiodo (Shelly)</span>
+                <button
+                  type="button"
+                  onClick={handleRefreshPhotoperiodShelly}
+                  disabled={refreshingPhotoperiod || savingControl}
+                  title="Verificar estado real ON/OFF de todos los interruptores Shelly ahora"
+                  className="p-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-emerald-300 disabled:opacity-50 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingPhotoperiod ? 'animate-spin text-emerald-400' : ''}`} />
+                </button>
+              </div>
+              <div className="flex items-center gap-2 mt-1">
+                {isLightOn ? (
+                  <>
+                    <Sun className="w-5 h-5 text-amber-400 animate-pulse shrink-0" />
+                    <span className="text-lg font-bold text-white leading-tight">DÍA (Luces ON)</span>
+                  </>
+                ) : (
+                  <>
+                    <Moon className="w-5 h-5 text-indigo-400 animate-pulse shrink-0" />
+                    <span className="text-lg font-bold text-white leading-tight">NOCHE (Luces OFF)</span>
+                  </>
+                )}
+              </div>
+              <span className="text-[11px] text-neutral-500 mt-0.5 block">
+                Usando consignas de {isLightOn ? 'DÍA' : 'NOCHE'}
+              </span>
             </div>
-            <span className="text-[11px] text-neutral-500 mt-1 block">
-              Usando consignas de {isLightOn ? 'DÍA' : 'NOCHE'}
-            </span>
+            <div className={`w-9 h-9 rounded-full flex items-center justify-center border shrink-0 ${
+              isLightOn
+                ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'
+            }`}>
+              <Zap className="w-4 h-4" />
+            </div>
           </div>
-          <div className={`w-10 h-10 rounded-full flex items-center justify-center border ${
-            isLightOn
-              ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-              : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'
-          }`}>
-            <Zap className="w-5 h-5" />
+
+          <div className="pt-2 border-t border-neutral-800/80 space-y-1.5">
+            <div className="flex items-center justify-between gap-1 text-[10px]">
+              <span className={photoperiodInfo?.online ? 'text-emerald-300 font-medium truncate' : 'text-red-300 font-medium truncate'}>
+                {photoperiodInfo?.online
+                  ? `🟢 Conectado · ${photoperiodInfo.name} (${photoperiodInfo.output ? 'ON' : 'OFF'})`
+                  : `🔴 Sin respuesta · ${photoperiodInfo?.name || autopilotControl.photoperiodShellyId}`}
+              </span>
+            </div>
+            <select
+              value={autopilotControl.photoperiodShellyId}
+              disabled={savingControl || refreshingPhotoperiod}
+              onChange={e =>
+                handleSetAutopilotControl(
+                  { photoperiodShellyId: e.target.value },
+                  'Interruptor Shelly de fotoperíodo actualizado y verificado.'
+                )
+              }
+              title="Seleccionar interruptor Shelly que define Día/Noche"
+              className="w-full bg-neutral-950 border border-neutral-800 hover:border-neutral-700 rounded-lg px-2 py-1 text-[11px] text-neutral-200 focus:outline-none focus:border-emerald-500"
+            >
+              {(shellySwitches.length > 0
+                ? shellySwitches
+                : [
+                    {
+                      deviceId: autopilotControl.photoperiodShellyId,
+                      name: photoperiodInfo?.name || autopilotControl.photoperiodShellyName || autopilotControl.photoperiodShellyId,
+                      type: 'shelly_1plus',
+                      online: Boolean(photoperiodInfo?.online),
+                      output: photoperiodInfo?.output ?? null,
+                      lastSeenAt: null,
+                    },
+                  ]
+              ).map(sw => (
+                <option key={sw.deviceId} value={sw.deviceId}>
+                  {sw.online
+                    ? `🟢 ${sw.name} — ${sw.output === true ? 'ON (En línea)' : sw.output === false ? 'OFF (En línea)' : 'En línea'}`
+                    : `⚪ ${sw.name} — Offline`}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
