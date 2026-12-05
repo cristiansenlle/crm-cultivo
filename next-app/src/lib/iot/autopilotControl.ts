@@ -54,6 +54,13 @@ export interface ShellySwitchRuntime {
   updatedAt: string;
 }
 
+export interface CompressorGuardState {
+  lastOffAt: string | null;
+  lastOnAt: string | null;
+  dryAirLatch: boolean;
+  recentStarts: string[];
+}
+
 export interface AutopilotControlStore {
   masterMode: AutopilotMasterMode;
   strategy: AutopilotStrategy;
@@ -65,8 +72,34 @@ export interface AutopilotControlStore {
   photoperiodShellyId: string;
   photoperiodShellyName: string | null;
   vpdConfig: VpdSmartConfig;
+  compressorGuard: CompressorGuardState;
   lastDecision: AutopilotDecision | null;
   updatedAt: string;
+}
+
+export const DEFAULT_COMPRESSOR_GUARD: CompressorGuardState = {
+  lastOffAt: null,
+  lastOnAt: null,
+  dryAirLatch: false,
+  recentStarts: [],
+};
+
+export function normalizeCompressorGuard(
+  input?: Partial<CompressorGuardState> | null
+): CompressorGuardState {
+  const src = input && typeof input === 'object' ? input : {};
+  const nowMs = Date.now();
+  const validStart = (v: unknown): v is string => {
+    if (typeof v !== 'string') return false;
+    const ms = new Date(v).getTime();
+    return Number.isFinite(ms) && nowMs - ms < 3_600_000;
+  };
+  return {
+    lastOffAt: typeof src.lastOffAt === 'string' && !Number.isNaN(new Date(src.lastOffAt).getTime()) ? src.lastOffAt : null,
+    lastOnAt: typeof src.lastOnAt === 'string' && !Number.isNaN(new Date(src.lastOnAt).getTime()) ? src.lastOnAt : null,
+    dryAirLatch: Boolean(src.dryAirLatch),
+    recentStarts: Array.isArray(src.recentStarts) ? src.recentStarts.filter(validStart).slice(-10) : [],
+  };
 }
 
 export const DEFAULT_VPD_SMART_CONFIG: VpdSmartConfig = {
@@ -77,7 +110,7 @@ export const DEFAULT_VPD_SMART_CONFIG: VpdSmartConfig = {
   swingHorizontal: false,
   idleAction: 'off',
   hysteresisKpa: 0.05,
-  cooldownMinutes: 5,
+  cooldownMinutes: 10,
 };
 
 export function normalizeVpdConfig(
@@ -98,7 +131,7 @@ export function normalizeVpdConfig(
       ? Math.round(Math.max(0.01, Math.min(0.3, hystRaw)) * 100) / 100
       : base.hysteresisKpa,
     cooldownMinutes: Number.isFinite(coolRaw)
-      ? Math.max(1, Math.min(30, Math.round(coolRaw)))
+      ? Math.max(5, Math.min(30, Math.round(coolRaw)))
       : base.cooldownMinutes,
   };
 }
@@ -125,6 +158,7 @@ function buildDefaults(): AutopilotControlStore {
     photoperiodShellyId: DEFAULT_PHOTOPERIOD_SHELLY_ID,
     photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
+    compressorGuard: { ...DEFAULT_COMPRESSOR_GUARD, recentStarts: [] },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
   };
@@ -178,6 +212,7 @@ export function readAutopilotControl(): AutopilotControlStore {
             ? parsed.photoperiodShellyName.trim()
             : null,
         vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
+        compressorGuard: normalizeCompressorGuard(parsed.compressorGuard),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
       };
@@ -199,13 +234,19 @@ export function readAutopilotControl(): AutopilotControlStore {
 }
 
 export function updateAutopilotControl(
-  patch: Partial<Omit<AutopilotControlStore, 'vpdConfig'>> & { vpdConfig?: Partial<VpdSmartConfig> }
+  patch: Partial<Omit<AutopilotControlStore, 'vpdConfig' | 'compressorGuard'>> & {
+    vpdConfig?: Partial<VpdSmartConfig>;
+    compressorGuard?: Partial<CompressorGuardState>;
+  }
 ): AutopilotControlStore {
   const current = readAutopilotControl();
   const next: AutopilotControlStore = {
     ...current,
     ...patch,
     vpdConfig: patch.vpdConfig ? normalizeVpdConfig(patch.vpdConfig, current.vpdConfig) : current.vpdConfig,
+    compressorGuard: patch.compressorGuard
+      ? normalizeCompressorGuard({ ...current.compressorGuard, ...patch.compressorGuard })
+      : current.compressorGuard,
     updatedAt: new Date().toISOString(),
   };
   writeStoreAtomic(next);

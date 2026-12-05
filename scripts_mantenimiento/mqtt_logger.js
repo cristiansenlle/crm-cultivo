@@ -472,8 +472,31 @@ const DEFAULT_VPD_CONFIG = {
   swingHorizontal: false,
   idleAction: 'off',
   hysteresisKpa: 0.05,
-  cooldownMinutes: 5,
+  cooldownMinutes: 10,
 };
+
+const DEFAULT_COMPRESSOR_GUARD = {
+  lastOffAt: null,
+  lastOnAt: null,
+  dryAirLatch: false,
+  recentStarts: [],
+};
+
+function normalizeCompressorGuard(input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const nowMs = Date.now();
+  const validStart = (v) => {
+    if (typeof v !== 'string') return false;
+    const ms = new Date(v).getTime();
+    return Number.isFinite(ms) && nowMs - ms < 3600000;
+  };
+  return {
+    lastOffAt: typeof src.lastOffAt === 'string' && !Number.isNaN(new Date(src.lastOffAt).getTime()) ? src.lastOffAt : null,
+    lastOnAt: typeof src.lastOnAt === 'string' && !Number.isNaN(new Date(src.lastOnAt).getTime()) ? src.lastOnAt : null,
+    dryAirLatch: Boolean(src.dryAirLatch),
+    recentStarts: Array.isArray(src.recentStarts) ? src.recentStarts.filter(validStart).slice(-10) : [],
+  };
+}
 
 function normalizeVpdConfig(input, base = DEFAULT_VPD_CONFIG) {
   const src = input && typeof input === 'object' ? input : {};
@@ -490,7 +513,7 @@ function normalizeVpdConfig(input, base = DEFAULT_VPD_CONFIG) {
       ? Math.round(Math.max(0.01, Math.min(0.3, hystRaw)) * 100) / 100
       : base.hysteresisKpa,
     cooldownMinutes: Number.isFinite(coolRaw)
-      ? Math.max(1, Math.min(30, Math.round(coolRaw)))
+      ? Math.max(5, Math.min(30, Math.round(coolRaw)))
       : base.cooldownMinutes,
   };
 }
@@ -507,6 +530,7 @@ function defaultAutopilotControl() {
     photoperiodShellyId: DEFAULT_PHOTOPERIOD_SHELLY_ID,
     photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_CONFIG },
+    compressorGuard: { ...DEFAULT_COMPRESSOR_GUARD, recentStarts: [] },
     lastDecision: null,
     updatedAt: new Date().toISOString(),
   };
@@ -550,6 +574,7 @@ function readAutopilotControl() {
             ? parsed.photoperiodShellyName.trim()
             : null,
         vpdConfig: normalizeVpdConfig(parsed.vpdConfig, defaults.vpdConfig),
+        compressorGuard: normalizeCompressorGuard(parsed.compressorGuard),
         lastDecision: parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : defaults.updatedAt,
       };
@@ -575,6 +600,9 @@ function writeAutopilotControl(patch) {
     ...current,
     ...patch,
     vpdConfig: patch.vpdConfig ? normalizeVpdConfig(patch.vpdConfig, current.vpdConfig) : current.vpdConfig,
+    compressorGuard: patch.compressorGuard
+      ? normalizeCompressorGuard({ ...current.compressorGuard, ...patch.compressorGuard })
+      : current.compressorGuard,
     updatedAt: new Date().toISOString(),
   };
   writeAutopilotControlAtomic(next);
@@ -788,28 +816,34 @@ async function syncTuyaAcDigitalTwin() {
 
     // Detección automática de intervención manual externa (SmartLife o botón físico)
     const ctrl = readAutopilotControl();
-    if (
-      powerFlipped &&
-      Date.now() - tuyaRuntimeMeta.lastAutoCommandAt > 90000 &&
-      ctrl.masterMode === 'auto' &&
-      ctrl.manualOverrideMinutes > 0
-    ) {
-      const pauseUntil = new Date(Date.now() + ctrl.manualOverrideMinutes * 60000).toISOString();
-      console.log(`[CLIMA AUTO] ✋ Cambio manual externo detectado en Aire Portátil (${nextPowerState.toUpperCase()}) -> pausando piloto ${ctrl.manualOverrideMinutes} min.`);
-      writeAutopilotControl({
-        masterMode: 'paused',
-        pauseReason: 'manual_override',
-        pauseUntil,
-        lastDecision: {
-          ...(ctrl.lastDecision || {}),
-          status: 'paused',
-          headline: `Respeto de control manual activo (${ctrl.manualOverrideMinutes} min)`,
-          detail: `Cambio manual externo detectado (${nextPowerState === 'on' ? 'encendido' : 'apagado'} desde SmartLife o equipo físico).`,
-          deviceOnline: isOnline,
-          waterFull: tuyaRuntimeMeta.waterFull,
-          evaluatedAt: new Date().toISOString(),
-        },
-      });
+    if (powerFlipped && Date.now() - tuyaRuntimeMeta.lastAutoCommandAt > 90000) {
+      const extGuardPatch =
+        nextPowerState === 'off'
+          ? { lastOffAt: new Date().toISOString() }
+          : { lastOnAt: new Date().toISOString() };
+      const nextGuard = { ...normalizeCompressorGuard(ctrl.compressorGuard), ...extGuardPatch };
+
+      if (ctrl.masterMode === 'auto' && ctrl.manualOverrideMinutes > 0) {
+        const pauseUntil = new Date(Date.now() + ctrl.manualOverrideMinutes * 60000).toISOString();
+        console.log(`[CLIMA AUTO] ✋ Cambio manual externo detectado en Aire Portátil (${nextPowerState.toUpperCase()}) -> pausando piloto ${ctrl.manualOverrideMinutes} min.`);
+        writeAutopilotControl({
+          masterMode: 'paused',
+          pauseReason: 'manual_override',
+          pauseUntil,
+          compressorGuard: nextGuard,
+          lastDecision: {
+            ...(ctrl.lastDecision || {}),
+            status: 'paused',
+            headline: `Respeto de control manual activo (${ctrl.manualOverrideMinutes} min)`,
+            detail: `Cambio manual externo detectado (${nextPowerState === 'on' ? 'encendido' : 'apagado'} desde SmartLife o equipo físico).`,
+            deviceOnline: isOnline,
+            waterFull: tuyaRuntimeMeta.waterFull,
+            evaluatedAt: new Date().toISOString(),
+          },
+        });
+      } else {
+        writeAutopilotControl({ compressorGuard: nextGuard });
+      }
     }
 
     // Watchdog anti-congelamiento / sensor Shelly H&T congelado
@@ -1081,13 +1115,25 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
   }
 
   const cfg = normalizeVpdConfig(autopilotCtrl.vpdConfig, DEFAULT_VPD_CONFIG);
+  let guard = normalizeCompressorGuard(autopilotCtrl.compressorGuard);
+  const persistGuard = (patch) => {
+    guard = normalizeCompressorGuard({ ...guard, ...patch });
+    writeAutopilotControl({ compressorGuard: guard });
+  };
   const vMin = getProfileBound(activeProfile, mode, 'vpd', 'min') ?? (mode === 'day' ? 1.0 : 0.8);
   const vMax = getProfileBound(activeProfile, mode, 'vpd', 'max') ?? (mode === 'day' ? 1.35 : 1.05);
   const tMin = getProfileBound(activeProfile, mode, 'temperature', 'min') ?? (mode === 'day' ? 22 : 18);
   const tMax = getProfileBound(activeProfile, mode, 'temperature', 'max') ?? (mode === 'day' ? 27 : 22);
   const hMax = getProfileBound(activeProfile, mode, 'humidity', 'max') ?? (mode === 'day' ? 65 : 55);
   const hyst = cfg.hysteresisKpa;
-  const cooldownMs = cfg.cooldownMinutes * 60 * 1000;
+  const minRestMs = Math.max(5, cfg.cooldownMinutes) * 60 * 1000;
+  const minRunMs = Math.min(minRestMs, 8 * 60 * 1000);
+  const cooldownMs = minRestMs;
+  const dryAirResumeTemp = tMax >= tMin + 1.5 ? Math.min(tMax, Number((tMin + 2.0).toFixed(1))) : tMax;
+
+  if (guard.dryAirLatch && (vpdLeaf <= vMax || tC >= dryAirResumeTemp)) {
+    persistGuard({ dryAirLatch: false });
+  }
 
   const eqState = store?.equipmentStates?.['Aire Portátil'];
   const currentPowerOn = tuyaRuntimeMeta.power !== null ? tuyaRuntimeMeta.power : eqState?.powerState === 'on';
@@ -1146,10 +1192,17 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
     };
   } else if (vpdLeaf > vMax) {
     if (tC <= tMin + 0.5) {
+      if (!guard.dryAirLatch) persistGuard({ dryAirLatch: true });
       target = idleTarget(
         'dry_air_warning',
         `Aire seco con T° en mínimo (${tC}°C / ${rh}% → VPD ${vpdLeaf} kPa)`,
-        `Enfriar bajaría la T° bajo el mínimo (${tMin}°C). Activá humidificador si querés bajar el VPD.`
+        `Enfriar bajaría la T° bajo el mínimo (${tMin}°C). Esperando T° ≥ ${dryAirResumeTemp}°C o humidificador.`
+      );
+    } else if (guard.dryAirLatch && tC < dryAirResumeTemp) {
+      target = idleTarget(
+        'dry_air_warning',
+        `Aire seco en espera térmica (${tC}°C / ${rh}% → VPD ${vpdLeaf} kPa)`,
+        `Protección anti-ciclaje activa: no reactivará Frío hasta ${dryAirResumeTemp}°C (o bajar VPD con humedad).`
       );
     } else if (cfg.allowCool) {
       target = {
@@ -1306,9 +1359,16 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
     }
   }
 
+  const isCompressorMode = (m) => m === 'cold' || m === 'hot' || m === 'wet';
   const lastSwitch = equipmentLastAutoSwitch['Aire Portátil'] || 0;
-  const elapsedSwitch = now - lastSwitch;
-  const cooldownRemMin = Math.max(1, Math.ceil((cooldownMs - elapsedSwitch) / 60000));
+  const persistedOffMs = guard.lastOffAt ? new Date(guard.lastOffAt).getTime() : 0;
+  const persistedOnMs = guard.lastOnAt ? new Date(guard.lastOnAt).getTime() : 0;
+  const lastOffMs = Math.max(persistedOffMs, !currentPowerOn && lastSwitch ? lastSwitch : 0);
+  const lastOnMs = Math.max(persistedOnMs, currentPowerOn && lastSwitch ? lastSwitch : 0);
+  const elapsedOff = lastOffMs > 0 ? now - lastOffMs : Number.POSITIVE_INFINITY;
+  const elapsedOn = lastOnMs > 0 ? now - lastOnMs : Number.POSITIVE_INFINITY;
+  const restRemMin = Math.max(1, Math.ceil((minRestMs - elapsedOff) / 60000));
+  const runRemMin = Math.max(1, Math.ceil((minRunMs - elapsedOn) / 60000));
 
   const checkOfflineGuard = () => {
     if (tuyaRuntimeMeta.online !== false) return false;
@@ -1331,13 +1391,13 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
       return;
     }
     const emergencyStop =
-      (currentMode === 'cold' && tC <= tMin + 0.3) ||
-      (currentMode === 'hot' && tC >= tMax + 0.5);
-    if (!emergencyStop && elapsedSwitch < cooldownMs) {
+      (currentMode === 'cold' && tC <= tMin - 1.0) ||
+      (currentMode === 'hot' && tC >= tMax + 1.5);
+    if (!emergencyStop && isCompressorMode(currentMode) && elapsedOn < minRunMs) {
       saveVpdDecision({
         status: 'cooldown',
-        headline: `Enfriando compresor — apagado en espera (${cooldownRemMin} min)`,
-        detail: `${target.headline} • Protección anti-cortociclo (${cfg.cooldownMinutes}m)`,
+        headline: `Completando marcha mínima del compresor — apagado en ${runRemMin} min`,
+        detail: `${target.headline} • Evita ciclos cortos de marcha`,
       });
       return;
     }
@@ -1348,6 +1408,10 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
       await issueTuyaProperties({ Power: false }, TUYA_AC_DEVICE_ID);
       tuyaRuntimeMeta.power = false;
       equipmentLastAutoSwitch['Aire Portátil'] = now;
+      persistGuard({
+        lastOffAt: new Date(now).toISOString(),
+        dryAirLatch: target.status === 'dry_air_warning' ? true : guard.dryAirLatch,
+      });
       updateBroadlinkEquipmentState('Aire Portátil', {
         powerState: 'off',
         powerEffect: 'off',
@@ -1442,14 +1506,109 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
     return;
   }
 
-  if (elapsedSwitch < cooldownMs) {
+  const stoppingCompressorIntoFan = currentPowerOn && isCompressorMode(currentMode) && target.mode === 'wind';
+  const isOppositeCycle =
+    currentPowerOn &&
+    ((currentMode === 'hot' && (target.mode === 'cold' || target.mode === 'wet')) ||
+      ((currentMode === 'cold' || currentMode === 'wet') && target.mode === 'hot'));
+
+  if (isOppositeCycle) {
+    if (elapsedOn < minRunMs) {
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Protección compresor — cambio de ciclo en ${runRemMin} min`,
+        detail: `Pendiente: ${target.headline} (completando marcha mínima)`,
+      });
+      return;
+    }
+    if (checkOfflineGuard()) return;
+    try {
+      tuyaRuntimeMeta.lastAutoCommandAt = Date.now();
+      await issueTuyaProperties({ Power: false }, TUYA_AC_DEVICE_ID);
+      tuyaRuntimeMeta.power = false;
+      equipmentLastAutoSwitch['Aire Portátil'] = now;
+      persistGuard({ lastOffAt: new Date(now).toISOString() });
+      updateBroadlinkEquipmentState('Aire Portátil', {
+        powerState: 'off',
+        powerEffect: 'off',
+        activeCommandId: null,
+        activeCommandName: `Pausa seguridad (${currentMode} → ${target.mode})`,
+        activeMode: currentMode,
+        isSequence: false,
+        steps: undefined,
+        source: 'automation',
+        ruleName: 'VPD Smart Autopilot',
+      });
+      await insertSupabase('climate_automation_logs', {
+        event_description: `[VPD SMART] Pausa de seguridad antes de invertir ciclo (${currentMode} → ${target.mode})`,
+        triggered_value: vpdLeaf,
+        mode,
+        command_name: 'VPD Smart: Apagar',
+      });
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Pausa obligatoria antes de invertir ${currentMode} → ${target.mode} (reposo ${cfg.cooldownMinutes} min)`,
+        detail: `Despresurizando compresor antes de cambiar al ciclo opuesto.`,
+      });
+      console.log(`[VPD SMART] 🛡️ Pausa de seguridad antes de invertir ciclo: ${currentMode} -> ${target.mode}`);
+    } catch (e) {
+      console.error('[VPD SMART] ❌ Error en pausa de inversión de ciclo:', e.message);
+      saveVpdDecision({
+        status: 'offline',
+        headline: `Error pausando inversión de ciclo: ${e.message}`,
+        detail: 'Se reintentará automáticamente.',
+      });
+    }
+    return;
+  }
+
+  if (stoppingCompressorIntoFan) {
+    const emergencyStop =
+      (currentMode === 'cold' && tC <= tMin - 1.0) ||
+      (currentMode === 'hot' && tC >= tMax + 1.5);
+    if (!emergencyStop && elapsedOn < minRunMs) {
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Completando marcha mínima del compresor — brisa en ${runRemMin} min`,
+        detail: `${target.headline} • Evita ciclos cortos`,
+      });
+      return;
+    }
+  }
+
+  const startingCompressor = isCompressorMode(target.mode) && (!currentPowerOn || currentMode === 'wind');
+  if (startingCompressor) {
+    if (elapsedOff < minRestMs) {
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Reposo de compresor activo — re-arranque en ${restRemMin} min`,
+        detail: `Pendiente: ${target.headline} (Reposo mín. ${cfg.cooldownMinutes} min)`,
+      });
+      return;
+    }
+    const recentStartsMs = guard.recentStarts
+      .map(s => new Date(s).getTime())
+      .filter(ms => Number.isFinite(ms) && now - ms < 3600000)
+      .sort((a, b) => a - b);
+    const isSevereThermalEmergency = target.mode === 'cold' && tC >= tMax + 2.5;
+    if (recentStartsMs.length >= 3 && !isSevereThermalEmergency) {
+      const nextSlotMin = Math.max(1, Math.ceil((recentStartsMs[0] + 3600000 - now) / 60000));
+      saveVpdDecision({
+        status: 'cooldown',
+        headline: `Límite de protección: máx. 3 arranques/hora (próximo en ${nextSlotMin} min)`,
+        detail: `Pendiente: ${target.headline}`,
+      });
+      return;
+    }
+  } else if (!stoppingCompressorIntoFan && (modeDiff || tempDiff) && isCompressorMode(currentMode) && elapsedOn < minRunMs) {
     saveVpdDecision({
       status: 'cooldown',
-      headline: `Protección compresor activa — cambio en ${cooldownRemMin} min`,
-      detail: `Pendiente: ${target.headline} (Cooldown ${cfg.cooldownMinutes} min)`,
+      headline: `Protección compresor — ajuste en ${runRemMin} min`,
+      detail: `Pendiente: ${target.headline}`,
     });
     return;
   }
+
   if (checkOfflineGuard()) return;
 
   const tuyaProps = {
@@ -1472,6 +1631,23 @@ async function evaluateVpdSmartAutopilot(tC, rh, vpdLeaf, activeProfile, mode, a
     tuyaRuntimeMeta.windspeed = target.windspeed;
     tuyaRuntimeMeta.sleepingMode = desiredSleep;
     tuyaRuntimeMeta.windshakeH = desiredSwing;
+
+    if (startingCompressor) {
+      const nowIso = new Date(now).toISOString();
+      const updatedStarts = guard.recentStarts
+        .filter(s => {
+          const ms = new Date(s).getTime();
+          return Number.isFinite(ms) && now - ms < 3600000;
+        })
+        .concat([nowIso])
+        .slice(-10);
+      persistGuard({ lastOnAt: nowIso, recentStarts: updatedStarts });
+    } else if (stoppingCompressorIntoFan) {
+      persistGuard({
+        lastOffAt: new Date(now).toISOString(),
+        dryAirLatch: target.status === 'dry_air_warning' ? true : guard.dryAirLatch,
+      });
+    }
 
     updateBroadlinkEquipmentState('Aire Portátil', {
       powerState: 'on',

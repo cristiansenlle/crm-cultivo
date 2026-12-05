@@ -48,7 +48,7 @@ const DEFAULT_VPD_SMART_CONFIG: VpdSmartConfig = {
   swingHorizontal: false,
   idleAction: 'off',
   hysteresisKpa: 0.05,
-  cooldownMinutes: 5,
+  cooldownMinutes: 10,
 };
 import {
   parseCommandMeta,
@@ -501,6 +501,12 @@ export default function ClimateAutomationPanel() {
     photoperiodShellyId: 'shellyplus1-8813bf9f8878',
     photoperiodShellyName: null,
     vpdConfig: { ...DEFAULT_VPD_SMART_CONFIG },
+    compressorGuard: {
+      lastOffAt: null,
+      lastOnAt: null,
+      dryAirLatch: false,
+      recentStarts: [],
+    },
     lastDecision: null,
     updatedAt: '',
   });
@@ -2568,10 +2574,10 @@ export default function ClimateAutomationPanel() {
                           }
                           className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-white text-xs"
                         >
-                          <option value={3}>Mínimo 3 min</option>
-                          <option value={5}>Mínimo 5 min (Rec.)</option>
+                          <option value={5}>Mínimo 5 min</option>
                           <option value={8}>Mínimo 8 min</option>
-                          <option value={10}>Mínimo 10 min</option>
+                          <option value={10}>Mínimo 10 min (Rec.)</option>
+                          <option value={15}>Mínimo 15 min</option>
                         </select>
                       </div>
 
