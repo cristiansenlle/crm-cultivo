@@ -412,6 +412,8 @@ export function getTemplateGridLayout(
 
 function normalizeLegacySensors(layout: PlantGridLayout): PlantGridLayout {
     if (!layout?.zones) return layout;
+    const seenZoneIds = new Set<string>();
+    const seenPlantIds = new Set<string>();
     const seenSensorIds = new Set<string>();
     const seenBioChannels = new Set<string>();
     const rows = Math.max(1, layout.grid_rows || 2);
@@ -421,6 +423,28 @@ function normalizeLegacySensors(layout: PlantGridLayout): PlantGridLayout {
 
     const zones = layout.zones.map((z, idx) => {
         let updated = { ...z };
+
+        const rawZoneId = String(updated.zone_id || '').trim();
+        const zoneKey = rawZoneId.toUpperCase();
+        if (!rawZoneId || seenZoneIds.has(zoneKey)) {
+            let n = 1;
+            while (seenZoneIds.has(`P${n}`)) n++;
+            updated.zone_id = `P${n}`;
+        } else {
+            updated.zone_id = rawZoneId;
+        }
+        seenZoneIds.add(updated.zone_id.toUpperCase());
+
+        const rawPlantId = String(updated.plant_id || '').trim();
+        const plantKey = rawPlantId.toUpperCase();
+        if (!rawPlantId || seenPlantIds.has(plantKey)) {
+            let m = 1;
+            while (seenPlantIds.has(`PL-${String(m).padStart(2, '0')}`)) m++;
+            updated.plant_id = `PL-${String(m).padStart(2, '0')}`;
+        } else {
+            updated.plant_id = rawPlantId;
+        }
+        seenPlantIds.add(updated.plant_id.toUpperCase());
 
         // Garantizar coordenadas relativas (x_pct, y_pct, w_pct, h_pct) si venían de versión anterior
         if (
@@ -501,8 +525,9 @@ export function loadPlantGrid(): PlantGridLayout {
 }
 
 export function savePlantGrid(layout: PlantGridLayout): PlantGridLayout {
+    const normalizedLayout = normalizeLegacySensors(layout);
     const updated: PlantGridLayout = {
-        ...layout,
+        ...normalizedLayout,
         updated_at: new Date().toISOString()
     };
 
@@ -584,8 +609,8 @@ export function normalizeBox2dToPct(
 
     const cx = (xmin + xmax) / 2;
     const cy = (ymin + ymax) / 2;
-    const w_pct = round1(clampNum(xmax - xmin, 8.5, 85));
-    const h_pct = round1(clampNum(ymax - ymin, 12.5, 85));
+    const w_pct = round1(clampNum(xmax - xmin, 6.0, 85));
+    const h_pct = round1(clampNum(ymax - ymin, 10.0, 85));
     const x_pct = round1(clampNum(cx - w_pct / 2, 0, 100 - w_pct));
     const y_pct = round1(clampNum(cy - h_pct / 2, 0, 100 - h_pct));
 
@@ -652,12 +677,12 @@ export function reconcileSpatialTracking(
         const cx = pct.x_pct + pct.w_pct / 2;
         const cy = pct.y_pct + pct.h_pct / 2;
 
-        // Deduplicar cajas duplicadas de una misma maceta sin fusionar filas superior/inferior contiguas
+        // Deduplicar cajas duplicadas de una misma maceta sin fusionar macetas pequeñas contiguas
         const isDuplicate = normalizedList.some(
             existing =>
-                computeIoU(existing.pct, pct) > 0.42 ||
-                computeContainment(existing.pct, pct) > 0.58 ||
-                Math.hypot(existing.cx - cx, existing.cy - cy) < 5.6
+                computeIoU(existing.pct, pct) > 0.45 ||
+                computeContainment(existing.pct, pct) > 0.62 ||
+                Math.hypot(existing.cx - cx, existing.cy - cy) < 3.8
         );
         if (isDuplicate) continue;
         normalizedList.push({ ...raw, pct, cx, cy });
@@ -777,8 +802,8 @@ export function reconcileSpatialTracking(
     const addedZones: string[] = [];
     const zonesToDelete = new Set<number>();
     const shouldRemoveMissing = Boolean(
-        options?.replaceAll ||
-        ((options?.markMissing || grid.auto_add_remove_zones !== false) && normalizedList.length < activeZoneIndices.length)
+        normalizedList.length > 0 &&
+        (options?.replaceAll || options?.markMissing || grid.auto_add_remove_zones !== false)
     );
 
     // Aplicar emparejamientos y eliminar definitivamente las etiquetas sobrantes
@@ -790,10 +815,10 @@ export function reconcileSpatialTracking(
             const sizeDiff = Math.abs(det.pct.w_pct - (z.w_pct ?? 20)) + Math.abs(det.pct.h_pct - (z.h_pct ?? 25));
 
             matchedCount++;
-            const movedSignificantly = moveDist >= 2.5;
+            const movedSignificantly = moveDist >= 3.5;
             if (movedSignificantly) movedCount++;
 
-            if (options?.forceSnap || moveDist >= 2.0 || sizeDiff >= 6.0) {
+            if (options?.forceSnap || moveDist >= 3.5 || sizeDiff >= 10.0) {
                 z.x_pct = det.pct.x_pct;
                 z.y_pct = det.pct.y_pct;
                 z.w_pct = det.pct.w_pct;
@@ -821,20 +846,23 @@ export function reconcileSpatialTracking(
         : (grid.auto_add_remove_zones !== false);
 
     if (allowAddNew) {
-        const sampleActive = zonesCopy.find(z => z.active && z.presence_status !== 'MISSING') || zonesCopy[0];
+        const survivingZones = zonesCopy.filter((_, idx) => !zonesToDelete.has(idx));
+        const sampleActive = survivingZones.find(z => z.active && z.presence_status !== 'MISSING') || survivingZones[0] || zonesCopy[0];
         const defaultPlantName = sampleActive?.plant_name || 'Nueva Planta';
         const defaultStrain = sampleActive?.strain || 'Red Hot Cookies';
         const defaultBiotype = sampleActive?.biotype || 'HYBRID_50_50';
         const defaultAntho = sampleActive?.natural_anthocyanins ?? true;
         const defaultDays = sampleActive?.expected_flowering_days || 60;
 
-        const usedSensorIds = new Set(zonesCopy.map(z => z.soil_sensor_id).filter(Boolean));
-        const usedZoneIds = new Set(zonesCopy.map(z => String(z.zone_id || '').toUpperCase()));
+        const usedSensorIds = new Set(survivingZones.map(z => z.soil_sensor_id).filter(Boolean));
+        const usedZoneIds = new Set(survivingZones.map(z => String(z.zone_id || '').toUpperCase()));
+        const usedPlantIds = new Set(survivingZones.map(z => String(z.plant_id || '').toUpperCase()));
 
-        // Solo crear zonas nuevas si la cámara detectó realmente más ejemplares que los activos mapeados
-        const maxNewZonesToCreate = Math.max(0, normalizedList.length - activeZoneIndices.length);
+        // Solo crear zonas nuevas para detecciones no emparejadas
+        const maxNewZonesToCreate = Math.max(0, normalizedList.length - matchedCount);
         let createdCount = 0;
-        let nextNumber = zonesCopy.length + 1;
+        let nextNumber = 1;
+        let nextPlantNumber = 1;
         for (let detIdx = 0; detIdx < normalizedList.length; detIdx++) {
             if (createdCount >= maxNewZonesToCreate) break;
             if (matchedDetIndices.has(detIdx)) continue;
@@ -847,6 +875,13 @@ export function reconcileSpatialTracking(
             usedZoneIds.add(newZoneId);
             nextNumber++;
 
+            while (usedPlantIds.has(`PL-${String(nextPlantNumber).padStart(2, '0')}`)) {
+                nextPlantNumber++;
+            }
+            const newPlantId = `PL-${String(nextPlantNumber).padStart(2, '0')}`;
+            usedPlantIds.add(newPlantId);
+            nextPlantNumber++;
+
             const freeSensor = DEFAULT_SOIL_SENSORS.find(s => !usedSensorIds.has(s.id));
             if (freeSensor) usedSensorIds.add(freeSensor.id);
 
@@ -858,7 +893,7 @@ export function reconcileSpatialTracking(
                 y_pct: det.pct.y_pct,
                 w_pct: det.pct.w_pct,
                 h_pct: det.pct.h_pct,
-                plant_id: `PL-${String(zonesCopy.length + 1).padStart(2, '0')}`,
+                plant_id: newPlantId,
                 plant_name: det.visual_label_read ? `${defaultPlantName} (${det.visual_label_read})` : defaultPlantName,
                 strain: defaultStrain,
                 biotype: defaultBiotype,
@@ -887,9 +922,12 @@ export function reconcileSpatialTracking(
     }
     const summaryMessage = parts.join(' • ');
 
-    const finalZones = zonesToDelete.size > 0
+    let finalZones = zonesToDelete.size > 0
         ? zonesCopy.filter((_, idx) => !zonesToDelete.has(idx))
         : zonesCopy;
+    if (finalZones.length === 0 && zonesCopy.length > 0) {
+        finalZones = zonesCopy;
+    }
 
     const updatedGrid: PlantGridLayout = {
         ...grid,

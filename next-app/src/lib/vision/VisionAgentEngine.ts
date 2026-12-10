@@ -656,13 +656,20 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
     private static async detectContainersBlind(
         formattedImageData: string
     ): Promise<{ crop_detected: boolean; detected_plants: DetectedPlantBox[] }> {
-        const detectPrompt = `Detect ONLY the real, currently present individual seedling/plant pots and transparent plastic bottle domes inside this overhead (top-down) grow tent image.
-Do NOT guess a grid or assume any fixed plant count. Count ONLY what is physically present in the pixels right now.
-ONE-BOX-PER-UNIT RULE: A transparent bottle dome placed over a pot (for example a pink pot or dark pot sitting inside a cut plastic bottle) is ONE SINGLE unit — NEVER output one box for the dome top and another overlapping box for the inner pot or soil.
-ADJACENT UNIT RULE: When distinct physical domes sit near each other in a cluster on a tray, give each separate plant unit its own box, without splitting one single bottle into two boxes.
-EMPTY TRAY & EXCLUSION RULE: If the right-side cardboard tray (or any cardboard surface) is empty or has only loose soil crumbs, return ZERO boxes on that empty tray. Do NOT detect fans, white styrofoam blocks, wood tent posts, cables, reflective walls, shadows, or empty cardboard as plants.
+        const detectPrompt = `Detect EVERY real, physically present individual cannabis plant pot OR transparent plastic bottle humidity dome in this overhead (top-down) grow tent photo.
+Do NOT guess a grid or assume any fixed count. Count ONLY what is physically visible right now.
 
-Return ONLY valid JSON with accurate count matching detected_plants.length:
+TWO VALID PLANT UNIT TYPES:
+1. OPEN SMALL SQUARE/ROUND POTS WITHOUT DOMES (for example small green, orange, black, pink, or colored nursery pots containing green cannabis seedlings/plants with visible green leaves). Do NOT miss smaller open pots sitting near domes!
+2. TRANSPARENT PLASTIC BOTTLE DOMES (cut clear plastic bottles placed over pots, often with condensation or green leaves inside).
+
+DETECTION & EXCLUSION RULES:
+- ONE-BOX-PER-UNIT: A transparent bottle dome placed over a pot is ONE SINGLE unit — NEVER output two overlapping boxes for the dome and its inner pot/soil.
+- ADJACENT UNITS: When multiple open pots or domes sit close together in rows on a tray, give each separate pot/dome its own tight box without merging neighbors.
+- TIGHT BOXES: Draw box_2d tightly around the single plant/pot or single bottle dome only.
+- STRICT EXCLUSIONS: If the right-side cardboard tray (or any cardboard surface) is empty or has only loose soil crumbs, return ZERO boxes there. NEVER detect black clip fans, wooden tent posts/beams, white styrofoam blocks, cables, reflective silver mylar walls/folds, shadows, or empty cardboard as plants.
+
+Return ONLY valid JSON with accurate count matching detected_plants.length, sorted top-to-bottom then left-to-right:
 {
   "crop_detected": true,
   "count": 1,
@@ -673,14 +680,14 @@ Return ONLY valid JSON with accurate count matching detected_plants.length:
       "dome_detected": true,
       "dome_status": "OPTIMAL_HUMIDITY",
       "visual_substrate_moisture": "MOIST_OPTIMAL",
-      "estimated_canopy_share_pct": 18,
-      "pot_description": "maceta rosa con planta vegetativa vigorosa de varios nudos bajo domo",
+      "estimated_canopy_share_pct": 12,
+      "pot_description": "maceta cuadrada naranja sin domo / domo transparente con plántula",
       "notes": "observación física breve en español"
     }
   ]
 }
 
-Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit based on visible green leaf size inside each dome/pot, and use integer coordinates [ymin, xmin, ymax, xmax] normalized 0..1000 (0=top/left, 1000=bottom/right).`;
+Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit based on visible green leaf area, set dome_detected=false when a pot has NO bottle dome over it, and use integer coordinates [ymin, xmin, ymax, xmax] normalized 0..1000 (0=top/left, 1000=bottom/right).`;
 
         return await this.callVisionModel<{ crop_detected: boolean; detected_plants: DetectedPlantBox[] }>(
             detectPrompt,
@@ -855,83 +862,64 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
     }
 
     private static async callVisionModel<T>(prompt: string, formattedImageData: string): Promise<T> {
-        const openRouterKey = process.env.OPENROUTER_API_KEY || '';
         const geminiKey = process.env.GEMINI_API_KEY || '';
+        const openRouterKey = process.env.OPENROUTER_API_KEY || '';
 
-        if (openRouterKey) {
+        if (geminiKey) {
             try {
-                let aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${openRouterKey}`,
-                        'HTTP-Referer': 'https://cannabiscrm.com',
-                        'X-Title': 'CRM Cannabis Vision Agent v2',
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        model: 'google/gemini-2.5-flash',
-                        temperature: 0.1,
-                        messages: [
-                            {
-                                role: 'user',
-                                content: [
-                                    { type: 'text', text: prompt },
-                                    { type: 'image_url', image_url: { url: formattedImageData } }
-                                ]
-                            }
-                        ],
-                        response_format: { type: 'json_object' }
-                    })
-                });
-
-                if (!aiResponse.ok) {
-                    console.warn('[VisionAgentEngine] Intento con gemini-2.5-flash fallo, intentando fallback...');
-                    aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-                        method: 'POST',
-                        headers: {
-                            'Authorization': `Bearer ${openRouterKey}`,
-                            'HTTP-Referer': 'https://cannabiscrm.com',
-                            'X-Title': 'CRM Cannabis Vision Agent v2',
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify({
-                            model: 'google/gemini-2.5-flash-lite',
-                            messages: [
-                                {
-                                    role: 'user',
-                                    content: [
-                                        { type: 'text', text: prompt },
-                                        { type: 'image_url', image_url: { url: formattedImageData } }
-                                    ]
-                                }
-                            ],
-                            response_format: { type: 'json_object' }
-                        })
-                    });
-                }
-
-                if (!aiResponse.ok) {
-                    const err = await aiResponse.text();
-                    throw new Error(`OpenRouter Error: ${err}`);
-                }
-
-                const data = await aiResponse.json();
-                let rawText = data.choices?.[0]?.message?.content || '{}';
-                rawText = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-                return JSON.parse(rawText) as T;
-            } catch (openRouterErr) {
-                console.warn('Fallback a Gemini directo por error en OpenRouter:', openRouterErr);
                 return await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey);
+            } catch (geminiErr: any) {
+                console.warn(
+                    '[VisionAgentEngine] Gemini directo falló, intentando respaldo vía OpenRouter:',
+                    geminiErr?.message || geminiErr
+                );
+                if (!openRouterKey) {
+                    throw geminiErr;
+                }
             }
-        } else if (geminiKey) {
-            return await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey);
         }
 
-        throw new Error('No hay API Keys de visión disponibles (OPENROUTER_API_KEY o GEMINI_API_KEY faltantes)');
+        if (openRouterKey) {
+            const aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${openRouterKey}`,
+                    'HTTP-Referer': 'https://cannabiscrm.com',
+                    'X-Title': 'CRM Cannabis Vision Agent v2',
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    model: 'google/gemini-2.5-flash-lite',
+                    temperature: 0.1,
+                    messages: [
+                        {
+                            role: 'user',
+                            content: [
+                                { type: 'text', text: prompt },
+                                { type: 'image_url', image_url: { url: formattedImageData } }
+                            ]
+                        }
+                    ],
+                    response_format: { type: 'json_object' }
+                })
+            });
+
+            if (!aiResponse.ok) {
+                const err = await aiResponse.text();
+                throw new Error(`OpenRouter Error (${aiResponse.status}): ${err}`);
+            }
+
+            const data = await aiResponse.json();
+            let rawText = data.choices?.[0]?.message?.content || '{}';
+            rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+            return JSON.parse(rawText) as T;
+        }
+
+        throw new Error('No hay API Keys de visión disponibles (GEMINI_API_KEY u OPENROUTER_API_KEY faltantes)');
     }
 
     private static async fallbackGemini<T>(prompt: string, base64Url: string, apiKey: string): Promise<T> {
-        if (!apiKey) throw new Error('GEMINI_API_KEY no disponible para fallback');
+        if (!apiKey) throw new Error('GEMINI_API_KEY no disponible');
 
         const parts = base64Url.split(';base64,');
         const mimeType = parts[0].replace('data:', '') || 'image/jpeg';
@@ -964,11 +952,12 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
 
         if (!res.ok) {
             const err = await res.text();
-            throw new Error(`Gemini API Error: ${err}`);
+            throw new Error(`Gemini API Error (${res.status}): ${err}`);
         }
 
         const json = await res.json();
-        const text = json.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-        return JSON.parse(text) as T;
+        const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+        const cleanText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+        return JSON.parse(cleanText) as T;
     }
 }

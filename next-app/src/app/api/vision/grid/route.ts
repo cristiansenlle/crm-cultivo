@@ -328,10 +328,51 @@ export async function POST(req: NextRequest) {
             });
         }
 
+        if (body.action === 'delete_zone') {
+            const current = loadPlantGrid();
+            if ((current.zones || []).length <= 1) {
+                return NextResponse.json({ error: 'Debe quedar al menos 1 etiqueta en el mapa.' }, { status: 400 });
+            }
+            const targetIdx = typeof body.zone_index === 'number' ? body.zone_index : -1;
+            const targetId = String(body.zone_id || '').trim().toUpperCase();
+
+            let nextZones = current.zones;
+            if (targetIdx >= 0 && targetIdx < current.zones.length) {
+                nextZones = current.zones.filter((_, i) => i !== targetIdx);
+            } else if (targetId) {
+                let removed = false;
+                nextZones = current.zones.filter(z => {
+                    if (!removed && String(z.zone_id || '').toUpperCase() === targetId) {
+                        removed = true;
+                        return false;
+                    }
+                    return true;
+                });
+            }
+
+            const updated = savePlantGrid({
+                ...current,
+                layout_mode: 'freeform',
+                zones: nextZones
+            });
+            const liveCtx = adminSupabase
+                ? await fetchLiveSoilAndHistoryContext(adminSupabase, 20)
+                : { soilMoistureBySensorId: {}, historySnapshots: [] };
+            const reconciled = reconcilePerPlantAnalysis(updated, body.current_per_plant || [], {
+                soilMoistureBySensorId: liveCtx.soilMoistureBySensorId,
+                historySnapshots: liveCtx.historySnapshots
+            });
+            return NextResponse.json({
+                success: true,
+                grid: updated,
+                reconciled_per_plant: reconciled,
+                spatial_microclimate: computeSpatialMicroclimateInsight(updated, reconciled)
+            });
+        }
+
         if (body.grid) {
             const layout: PlantGridLayout = body.grid;
-            savePlantGrid(layout);
-            const normalized = loadPlantGrid();
+            const normalized = savePlantGrid(layout);
             const liveCtx = adminSupabase
                 ? await fetchLiveSoilAndHistoryContext(adminSupabase, 20)
                 : { soilMoistureBySensorId: {}, historySnapshots: [] };
@@ -339,10 +380,12 @@ export async function POST(req: NextRequest) {
                 soilMoistureBySensorId: liveCtx.soilMoistureBySensorId,
                 historySnapshots: liveCtx.historySnapshots
             });
-            // Disparar re-análisis en segundo plano con las nuevas coordenadas y genéticas
-            VisionAgentEngine.reanalyzeLatestCaptureWithCurrentGrid().catch(e =>
-                console.warn('[Grid POST] Re-analysis background warning:', e)
-            );
+            if (!body.skip_reanalyze) {
+                // Disparar re-análisis en segundo plano con las nuevas coordenadas y genéticas
+                VisionAgentEngine.reanalyzeLatestCaptureWithCurrentGrid().catch(e =>
+                    console.warn('[Grid POST] Re-analysis background warning:', e)
+                );
+            }
             return NextResponse.json({
                 success: true,
                 grid: normalized,

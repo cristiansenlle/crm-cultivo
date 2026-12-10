@@ -16,7 +16,8 @@ import {
     Trash2,
     Maximize2,
     Target,
-    Wind
+    Wind,
+    X
 } from 'lucide-react';
 import type {
     PlantGridLayout,
@@ -124,7 +125,10 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                 setAvailableStrains(data.available_strains || []);
                 setPerPlantResults(data.latest_per_plant || []);
                 setSpatialMicroclimate(data.spatial_microclimate || null);
-                if (data.grid?.zones?.length > 0 && !selectedZoneId) {
+                if (
+                    data.grid?.zones?.length > 0 &&
+                    (!selectedZoneId || !data.grid.zones.some((z: PlantZoneConfig) => z.zone_id === selectedZoneId))
+                ) {
                     setSelectedZoneId(data.grid.zones[0].zone_id);
                 }
             }
@@ -282,27 +286,36 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
         handleResizeGrid(r, c, count);
     };
 
-    const handleAddFreeZone = () => {
+    const handleAddFreeZone = async () => {
         if (!grid) return;
-        const idx = grid.zones.length;
-        const newZoneId = `P${idx + 1}`;
+        const usedZoneIds = new Set(grid.zones.map(z => String(z.zone_id || '').trim().toUpperCase()));
+        let nextNum = 1;
+        while (usedZoneIds.has(`P${nextNum}`)) nextNum++;
+        const newZoneId = `P${nextNum}`;
+
+        const usedPlantIds = new Set(grid.zones.map(z => String(z.plant_id || '').trim().toUpperCase()));
+        let nextPlantNum = 1;
+        while (usedPlantIds.has(`PL-${String(nextPlantNum).padStart(2, '0')}`)) nextPlantNum++;
+        const newPlantId = `PL-${String(nextPlantNum).padStart(2, '0')}`;
+
         const usedSensorIds = new Set(grid.zones.map(z => z.soil_sensor_id).filter(Boolean));
         const freeSensor = soilSensors.find(s => !usedSensorIds.has(s.id));
 
+        const sampleActive = grid.zones.find(z => z.active) || grid.zones[0];
         const newZone: PlantZoneConfig = {
             zone_id: newZoneId,
             row: 0,
-            col: idx,
-            x_pct: Math.min(72, 10 + (idx * 7) % 60),
-            y_pct: Math.min(68, 12 + (idx * 9) % 55),
-            w_pct: 24,
-            h_pct: 36,
-            plant_id: `PL-${String(idx + 1).padStart(2, '0')}`,
-            plant_name: `Planta #${idx + 1}`,
-            strain: availableStrains[0] || 'Nicole Punch',
-            biotype: 'INDICA_DOMINANT',
-            natural_anthocyanins: true,
-            expected_flowering_days: 60,
+            col: grid.zones.length,
+            x_pct: Math.min(78, 12 + ((nextNum - 1) * 8) % 60),
+            y_pct: Math.min(76, 12 + ((nextNum - 1) * 7) % 55),
+            w_pct: 12,
+            h_pct: 16,
+            plant_id: newPlantId,
+            plant_name: `Planta ${newZoneId}`,
+            strain: sampleActive?.strain || availableStrains[0] || 'Nicole Punch',
+            biotype: sampleActive?.biotype || 'HYBRID_50_50',
+            natural_anthocyanins: sampleActive?.natural_anthocyanins ?? true,
+            expected_flowering_days: sampleActive?.expected_flowering_days || 65,
             soil_sensor_id: freeSensor ? freeSensor.id : undefined,
             soil_sensor_pin: freeSensor ? freeSensor.label : 'Monitoreo Visual por IA',
             bio_channel: 'NONE',
@@ -310,28 +323,93 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
             notes: 'Zona libre personalizada'
         };
 
-        const updatedZones = [...grid.zones, newZone];
-        setGrid({
+        const updatedGrid: PlantGridLayout = {
             ...grid,
             layout_mode: 'freeform',
-            zones: updatedZones
-        });
+            zones: [...grid.zones, newZone]
+        };
+        setGrid(updatedGrid);
         setSelectedZoneId(newZoneId);
-        setCustomPlantCount(updatedZones.filter(z => z.active).length);
-        setSaveMessage(`➕ Zona libre ${newZoneId} agregada. Arrástrala sobre la maceta en la imagen y pulsa Guardar Mapa.`);
-        setTimeout(() => setSaveMessage(''), 4000);
+        setFreeformEditMode(true);
+        setCustomPlantCount(updatedGrid.zones.filter(z => z.active).length);
+
+        try {
+            const res = await fetch('/api/vision/grid', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ grid: updatedGrid, current_per_plant: perPlantResults, skip_reanalyze: true })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (data.grid) setGrid(data.grid);
+                if (Array.isArray(data.reconciled_per_plant)) setPerPlantResults(data.reconciled_per_plant);
+                if (data.spatial_microclimate) setSpatialMicroclimate(data.spatial_microclimate);
+                window.dispatchEvent(new CustomEvent('vision-grid-updated'));
+            }
+        } catch (err) {
+            console.error('Error guardando nueva zona libre:', err);
+        }
+
+        setSaveMessage(`➕ Etiqueta ${newZoneId} agregada. Arrástrala sobre la maceta en la foto y pulsa Guardar Mapa.`);
+        setTimeout(() => setSaveMessage(''), 4500);
     };
 
-    const handleRemoveSelectedZone = () => {
+    const handleRemoveZone = async (targetZoneId?: string, targetIndex?: number) => {
         if (!grid || grid.zones.length <= 1) return;
-        const filtered = grid.zones.filter(z => z.zone_id !== selectedZoneId);
-        setGrid({
+        const zoneIdToRemove = targetZoneId ?? selectedZone?.zone_id ?? selectedZoneId;
+
+        let filtered: PlantZoneConfig[];
+        let removedLabel = zoneIdToRemove;
+        if (typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < grid.zones.length) {
+            removedLabel = grid.zones[targetIndex]?.zone_id || zoneIdToRemove;
+            filtered = grid.zones.filter((_, idx) => idx !== targetIndex);
+        } else {
+            let removed = false;
+            filtered = grid.zones.filter(z => {
+                if (!removed && z.zone_id === zoneIdToRemove) {
+                    removed = true;
+                    return false;
+                }
+                return true;
+            });
+        }
+
+        const updatedGrid: PlantGridLayout = {
             ...grid,
             layout_mode: 'freeform',
             zones: filtered
-        });
-        setSelectedZoneId(filtered[0]?.zone_id || 'A1');
+        };
+        setGrid(updatedGrid);
+        if (selectedZoneId === zoneIdToRemove || !filtered.some(z => z.zone_id === selectedZoneId)) {
+            setSelectedZoneId(filtered[0]?.zone_id || '');
+        }
         setCustomPlantCount(filtered.filter(z => z.active).length);
+        setPerPlantResults(prev => prev.filter(p => p.zone_id !== removedLabel));
+
+        try {
+            const res = await fetch('/api/vision/grid', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'delete_zone',
+                    zone_id: zoneIdToRemove,
+                    zone_index: typeof targetIndex === 'number' ? targetIndex : undefined,
+                    current_per_plant: perPlantResults
+                })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (data.grid) setGrid(data.grid);
+                if (Array.isArray(data.reconciled_per_plant)) setPerPlantResults(data.reconciled_per_plant);
+                if (data.spatial_microclimate) setSpatialMicroclimate(data.spatial_microclimate);
+                window.dispatchEvent(new CustomEvent('vision-grid-updated'));
+            }
+        } catch (err) {
+            console.error('Error persistiendo eliminación de zona:', err);
+        }
+
+        setSaveMessage(`🗑️ Etiqueta ${removedLabel} eliminada del mapa.`);
+        setTimeout(() => setSaveMessage(''), 3500);
     };
 
     const handleSaveGrid = async () => {
@@ -819,7 +897,7 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
 
                         {/* Lienzo de Zonas Espaciales (Posicionamiento por Coordenadas % X, Y, Ancho, Alto) */}
                         <div className="absolute inset-0">
-                            {grid.zones.filter(zone => zone.active).map(zone => {
+                            {grid.zones.map((zone, zoneIdx) => ({ zone, zoneIdx })).filter(({ zone }) => zone.active).map(({ zone, zoneIdx }) => {
                                 const isSelected = zone.zone_id === selectedZone?.zone_id;
                                 const isDraggingThis = dragState?.zoneId === zone.zone_id;
                                 const plantDiag = perPlantResults.find(p => p.zone_id === zone.zone_id);
@@ -830,7 +908,7 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
 
                                 return (
                                     <div
-                                        key={zone.zone_id}
+                                        key={`${zone.zone_id}-${zoneIdx}`}
                                         onClick={() => setSelectedZoneId(zone.zone_id)}
                                         onPointerDown={e => {
                                             setSelectedZoneId(zone.zone_id);
@@ -942,6 +1020,21 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                                                     )}
                                                 </div>
                                             )}
+
+                                            {freeformEditMode && grid.zones.length > 1 && (
+                                                <button
+                                                    type="button"
+                                                    onPointerDown={e => e.stopPropagation()}
+                                                    onClick={e => {
+                                                        e.stopPropagation();
+                                                        handleRemoveZone(zone.zone_id, zoneIdx);
+                                                    }}
+                                                    className="shrink-0 p-0.5 rounded bg-red-500/20 hover:bg-red-500/40 text-red-300 border border-red-500/40 cursor-pointer"
+                                                    title={`Eliminar etiqueta ${zone.zone_id}`}
+                                                >
+                                                    <X className="w-2.5 h-2.5" />
+                                                </button>
+                                            )}
                                         </div>
 
                                         {/* Indicador de Coordenadas en Vivo al Arrastrar / Redimensionar */}
@@ -1051,6 +1144,48 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                         </div>
                     </div>
 
+                    {/* Selector Rápido de Todas las Etiquetas (Activas e Inactivas) con Eliminación en 1 Click */}
+                    <div className="p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 mr-1">
+                            Etiquetas ({grid.zones.length}):
+                        </span>
+                        {grid.zones.map((zone, zoneIdx) => {
+                            const isSelected = zone.zone_id === selectedZone?.zone_id;
+                            return (
+                                <div
+                                    key={`chip-${zone.zone_id}-${zoneIdx}`}
+                                    className={`flex items-center rounded-lg border text-[11px] font-mono transition-colors ${
+                                        isSelected
+                                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60 font-bold'
+                                            : !zone.active
+                                            ? 'bg-zinc-950/70 text-zinc-500 border-zinc-800 border-dashed'
+                                            : 'bg-zinc-950 text-zinc-300 border-zinc-800 hover:border-zinc-600'
+                                    }`}
+                                >
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedZoneId(zone.zone_id)}
+                                        className="px-2 py-1 cursor-pointer flex items-center gap-1"
+                                        title={`Seleccionar ${zone.zone_id}${zone.active ? '' : ' (Inactiva / Vacía)'}`}
+                                    >
+                                        <span>{zone.zone_id}</span>
+                                        {!zone.active && <span className="text-[9px] text-amber-400">(Vacía)</span>}
+                                    </button>
+                                    {grid.zones.length > 1 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => handleRemoveZone(zone.zone_id, zoneIdx)}
+                                            className="pr-1.5 pl-1 py-1 text-red-400 hover:text-red-200 hover:bg-red-500/20 rounded-r-lg cursor-pointer"
+                                            title={`Eliminar etiqueta ${zone.zone_id}`}
+                                        >
+                                            <X className="w-3 h-3" />
+                                        </button>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+
                     {/* Ajustes de Malla SCROG debajo del visor */}
                     <div className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-4 text-xs">
                         <label className="flex items-center gap-2 cursor-pointer text-zinc-200 font-medium">
@@ -1101,13 +1236,13 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                 {/* Columna Derecha (5 cols): Editor de Planta Individual Seleccionada */}
                 <div className="lg:col-span-5 bg-zinc-900/80 border border-zinc-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
                     <div className="flex flex-col gap-4">
-                        <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-                            <div className="flex items-center gap-2.5">
-                                <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono font-black text-sm">
+                        <div className="flex items-start justify-between gap-2 border-b border-zinc-800 pb-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <span className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono font-black text-sm">
                                     Zona {selectedZone.zone_id}
                                 </span>
-                                <div>
-                                    <h3 className="text-sm font-bold text-zinc-100">
+                                <div className="min-w-0">
+                                    <h3 className="text-sm font-bold text-zinc-100 truncate">
                                         Ficha Individual de Planta y Posición
                                     </h3>
                                     <p className="text-[11px] text-zinc-400 font-mono">
@@ -1116,7 +1251,7 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                                 </div>
                             </div>
 
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 shrink-0">
                                 <label className="flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
                                     <input
                                         type="checkbox"
@@ -1129,11 +1264,13 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
 
                                 {grid.zones.length > 1 && (
                                     <button
-                                        onClick={handleRemoveSelectedZone}
-                                        className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 transition-colors cursor-pointer"
+                                        type="button"
+                                        onClick={() => handleRemoveZone(selectedZone.zone_id)}
+                                        className="flex items-center gap-1 px-2 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-300 border border-red-500/40 text-[11px] font-semibold transition-colors cursor-pointer"
                                         title="Eliminar este recuadro de planta del mapa"
                                     >
                                         <Trash2 className="w-3.5 h-3.5" />
+                                        <span>Eliminar</span>
                                     </button>
                                 )}
                             </div>
@@ -1475,8 +1612,18 @@ export default function PlantGridMapper({ latestImageUrl, cropDetected = false }
                                 </div>
                             </div>
                         ) : (
-                            <div className="py-12 text-center text-zinc-500 text-xs">
-                                Esta zona está marcada como vacía (sin maceta). Activa la casilla superior si colocas una planta en esta posición.
+                            <div className="py-10 text-center text-zinc-400 text-xs flex flex-col items-center gap-3">
+                                <p>Esta zona está marcada como vacía (sin maceta). Activa la casilla superior si colocas una planta en esta posición.</p>
+                                {grid.zones.length > 1 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => handleRemoveZone(selectedZone.zone_id)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/30 text-red-300 border border-red-500/40 font-semibold transition-colors cursor-pointer"
+                                    >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>Eliminar Etiqueta {selectedZone.zone_id}</span>
+                                    </button>
+                                )}
                             </div>
                         )}
                     </div>
