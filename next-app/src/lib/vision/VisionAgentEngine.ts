@@ -866,16 +866,21 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
         const openRouterKey = process.env.OPENROUTER_API_KEY || '';
 
         if (geminiKey) {
-            try {
-                return await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey);
-            } catch (geminiErr: any) {
-                console.warn(
-                    '[VisionAgentEngine] Gemini directo falló, intentando respaldo vía OpenRouter:',
-                    geminiErr?.message || geminiErr
-                );
-                if (!openRouterKey) {
-                    throw geminiErr;
+            const directModels = ['gemini-2.5-flash', 'gemini-3-flash-preview'];
+            let lastGeminiErr: any = null;
+            for (const modelName of directModels) {
+                try {
+                    return await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey, modelName);
+                } catch (geminiErr: any) {
+                    lastGeminiErr = geminiErr;
+                    console.warn(
+                        `[VisionAgentEngine] Modelo Gemini directo (${modelName}) falló, intentando siguiente respaldo:`,
+                        geminiErr?.message || geminiErr
+                    );
                 }
+            }
+            if (!openRouterKey && lastGeminiErr) {
+                throw lastGeminiErr;
             }
         }
 
@@ -918,14 +923,19 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
         throw new Error('No hay API Keys de visión disponibles (GEMINI_API_KEY u OPENROUTER_API_KEY faltantes)');
     }
 
-    private static async fallbackGemini<T>(prompt: string, base64Url: string, apiKey: string): Promise<T> {
+    private static async fallbackGemini<T>(
+        prompt: string,
+        base64Url: string,
+        apiKey: string,
+        modelName = 'gemini-2.5-flash'
+    ): Promise<T> {
         if (!apiKey) throw new Error('GEMINI_API_KEY no disponible');
 
         const parts = base64Url.split(';base64,');
         const mimeType = parts[0].replace('data:', '') || 'image/jpeg';
         const base64Content = parts[1] || '';
 
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
         const res = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -952,7 +962,7 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
 
         if (!res.ok) {
             const err = await res.text();
-            throw new Error(`Gemini API Error (${res.status}): ${err}`);
+            throw new Error(`Gemini API Error [${modelName}] (${res.status}): ${err}`);
         }
 
         const json = await res.json();
