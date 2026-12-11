@@ -1110,7 +1110,33 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
         const openRouterKey = process.env.OPENROUTER_API_KEY || '';
         const geminiKey = process.env.GEMINI_API_KEY || '';
 
-        if (openRouterKey) {
+        const tryGeminiDirect = async (
+            models: string[]
+        ): Promise<{ result: { data: T; modelUsed: string; costUsd: number | null } | null; lastErr: any }> => {
+            if (!geminiKey) return { result: null, lastErr: null };
+            let lastErr: any = null;
+            for (const modelName of models) {
+                try {
+                    const data = await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey, modelName, extraImages);
+                    console.log(`[VisionAgentEngine] ✅ Gemini directo (${profile}) respondió con ${modelName} (cost=$0.00000)`);
+                    return { result: { data, modelUsed: `direct:${modelName}`, costUsd: 0 }, lastErr: null };
+                } catch (err: any) {
+                    lastErr = err;
+                    console.warn(
+                        `[VisionAgentEngine] Gemini directo (${modelName}) falló para ${profile}, intentando respaldo:`,
+                        err?.message || err
+                    );
+                }
+            }
+            return { result: null, lastErr };
+        };
+
+        const tryOpenRouter = async (): Promise<{
+            result: { data: T; modelUsed: string; costUsd: number | null } | null;
+            lastErr: any;
+        }> => {
+            if (!openRouterKey) return { result: null, lastErr: null };
+
             const openRouterCandidates: Array<{
                 model: string;
                 reasoning: { effort: 'none' | 'minimal' | 'low' | 'medium' };
@@ -1143,7 +1169,7 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
             }
             contentParts.push({ type: 'image_url', image_url: { url: formattedImageData } });
 
-            let lastOpenRouterErr: any = null;
+            let lastErr: any = null;
             for (const candidate of openRouterCandidates) {
                 try {
                     const aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -1175,40 +1201,42 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
                     const costUsd = json.usage?.cost !== undefined ? Number(json.usage.cost) : null;
                     const costLabel = costUsd !== null ? `${costUsd.toFixed(5)}` : 'n/a';
                     console.log(`[VisionAgentEngine] ✅ OpenRouter (${profile}) respondió con ${candidate.model} (cost=${costLabel})`);
-                    return { data: parsed, modelUsed: candidate.model, costUsd };
+                    return { result: { data: parsed, modelUsed: candidate.model, costUsd }, lastErr: null };
                 } catch (err: any) {
-                    lastOpenRouterErr = err;
+                    lastErr = err;
                     console.warn(
                         `[VisionAgentEngine] Candidato OpenRouter (${candidate.model}) falló, intentando siguiente:`,
                         err?.message || err
                     );
                 }
             }
+            return { result: null, lastErr };
+        };
 
-            if (!geminiKey && lastOpenRouterErr) {
-                throw lastOpenRouterErr;
-            }
+        // Híbrido:
+        // - Nivel 1 ('spatial' y 'diagnosis_hourly'): Gemini gratuito primero ($0) -> respaldo OpenRouter.
+        // - Nivel 2 ('diagnosis_deep'): OpenRouter primero (modelos Pro/3.8 con razonamiento) -> respaldo Gemini directo.
+        if (profile === 'spatial' || profile === 'diagnosis_hourly') {
+            const gAttempt = await tryGeminiDirect(['gemini-2.5-flash', 'gemini-3-flash-preview']);
+            if (gAttempt.result) return gAttempt.result;
+
+            const orAttempt = await tryOpenRouter();
+            if (orAttempt.result) return orAttempt.result;
+
+            if (orAttempt.lastErr) throw orAttempt.lastErr;
+            if (gAttempt.lastErr) throw gAttempt.lastErr;
+        } else {
+            const orAttempt = await tryOpenRouter();
+            if (orAttempt.result) return orAttempt.result;
+
+            const gAttempt = await tryGeminiDirect(['gemini-3.8-flash', 'gemini-3-flash-preview']);
+            if (gAttempt.result) return gAttempt.result;
+
+            if (gAttempt.lastErr) throw gAttempt.lastErr;
+            if (orAttempt.lastErr) throw orAttempt.lastErr;
         }
 
-        if (geminiKey) {
-            const directModels = ['gemini-2.5-flash', 'gemini-3-flash-preview'];
-            let lastGeminiErr: any = null;
-            for (const modelName of directModels) {
-                try {
-                    const data = await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey, modelName, extraImages);
-                    return { data, modelUsed: `direct:${modelName}`, costUsd: 0 };
-                } catch (geminiErr: any) {
-                    lastGeminiErr = geminiErr;
-                    console.warn(
-                        `[VisionAgentEngine] Respaldo Gemini directo (${modelName}) falló:`,
-                        geminiErr?.message || geminiErr
-                    );
-                }
-            }
-            if (lastGeminiErr) throw lastGeminiErr;
-        }
-
-        throw new Error('No hay API Keys de visión disponibles (OPENROUTER_API_KEY o GEMINI_API_KEY faltantes)');
+        throw new Error('No hay API Keys de visión disponibles (GEMINI_API_KEY u OPENROUTER_API_KEY faltantes)');
     }
 
     private static async fallbackGemini<T>(
