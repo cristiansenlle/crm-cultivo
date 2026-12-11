@@ -469,7 +469,7 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "suggested_actions": []
 }`;
 
-        const parsedResult = await this.callVisionModel<VisionAnalysisResult>(prompt, formattedImageData);
+        const parsedResult = await this.callVisionModel<VisionAnalysisResult>(prompt, formattedImageData, 'diagnosis');
 
         // 6. Normalizar y validar estrictamente según crop_detected
         const isCrop = parsedResult.crop_detected ?? (
@@ -691,7 +691,8 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
 
         return await this.callVisionModel<{ crop_detected: boolean; detected_plants: DetectedPlantBox[] }>(
             detectPrompt,
-            formattedImageData
+            formattedImageData,
+            'spatial'
         );
     }
 
@@ -861,9 +862,81 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
         }
     }
 
-    private static async callVisionModel<T>(prompt: string, formattedImageData: string): Promise<T> {
-        const geminiKey = process.env.GEMINI_API_KEY || '';
+    private static async callVisionModel<T>(
+        prompt: string,
+        formattedImageData: string,
+        profile: 'spatial' | 'diagnosis' = 'diagnosis'
+    ): Promise<T> {
         const openRouterKey = process.env.OPENROUTER_API_KEY || '';
+        const geminiKey = process.env.GEMINI_API_KEY || '';
+
+        if (openRouterKey) {
+            const openRouterCandidates: Array<{ model: string; reasoning: { effort: 'none' | 'minimal' | 'low' } }> =
+                profile === 'spatial'
+                    ? [
+                          { model: 'google/gemini-3.5-flash-lite', reasoning: { effort: 'minimal' } },
+                          { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'minimal' } },
+                          { model: 'qwen/qwen3.7-plus', reasoning: { effort: 'none' } }
+                      ]
+                    : [
+                          { model: 'google/gemini-3.8-flash', reasoning: { effort: 'low' } },
+                          { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'low' } },
+                          { model: 'qwen/qwen3.7-plus', reasoning: { effort: 'none' } }
+                      ];
+
+            let lastOpenRouterErr: any = null;
+            for (const candidate of openRouterCandidates) {
+                try {
+                    const aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${openRouterKey}`,
+                            'HTTP-Referer': 'https://cannabiscrm.com',
+                            'X-Title': 'CRM Cannabis Vision Agent v3',
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify({
+                            model: candidate.model,
+                            temperature: 0.1,
+                            reasoning: candidate.reasoning,
+                            messages: [
+                                {
+                                    role: 'user',
+                                    content: [
+                                        { type: 'text', text: prompt },
+                                        { type: 'image_url', image_url: { url: formattedImageData } }
+                                    ]
+                                }
+                            ],
+                            response_format: { type: 'json_object' }
+                        })
+                    });
+
+                    if (!aiResponse.ok) {
+                        const err = await aiResponse.text();
+                        throw new Error(`OpenRouter Error [${candidate.model}] (${aiResponse.status}): ${err}`);
+                    }
+
+                    const data = await aiResponse.json();
+                    let rawText = data.choices?.[0]?.message?.content || '{}';
+                    rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+                    const parsed = JSON.parse(rawText) as T;
+                    const cost = data.usage?.cost !== undefined ? `${Number(data.usage.cost).toFixed(5)}` : 'n/a';
+                    console.log(`[VisionAgentEngine] ✅ OpenRouter (${profile}) respondió con ${candidate.model} (cost=${cost})`);
+                    return parsed;
+                } catch (err: any) {
+                    lastOpenRouterErr = err;
+                    console.warn(
+                        `[VisionAgentEngine] Candidato OpenRouter (${candidate.model}) falló, intentando siguiente:`,
+                        err?.message || err
+                    );
+                }
+            }
+
+            if (!geminiKey && lastOpenRouterErr) {
+                throw lastOpenRouterErr;
+            }
+        }
 
         if (geminiKey) {
             const directModels = ['gemini-2.5-flash', 'gemini-3-flash-preview'];
@@ -874,53 +947,15 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
                 } catch (geminiErr: any) {
                     lastGeminiErr = geminiErr;
                     console.warn(
-                        `[VisionAgentEngine] Modelo Gemini directo (${modelName}) falló, intentando siguiente respaldo:`,
+                        `[VisionAgentEngine] Respaldo Gemini directo (${modelName}) falló:`,
                         geminiErr?.message || geminiErr
                     );
                 }
             }
-            if (!openRouterKey && lastGeminiErr) {
-                throw lastGeminiErr;
-            }
+            if (lastGeminiErr) throw lastGeminiErr;
         }
 
-        if (openRouterKey) {
-            const aiResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${openRouterKey}`,
-                    'HTTP-Referer': 'https://cannabiscrm.com',
-                    'X-Title': 'CRM Cannabis Vision Agent v2',
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    model: 'google/gemini-2.5-flash-lite',
-                    temperature: 0.1,
-                    messages: [
-                        {
-                            role: 'user',
-                            content: [
-                                { type: 'text', text: prompt },
-                                { type: 'image_url', image_url: { url: formattedImageData } }
-                            ]
-                        }
-                    ],
-                    response_format: { type: 'json_object' }
-                })
-            });
-
-            if (!aiResponse.ok) {
-                const err = await aiResponse.text();
-                throw new Error(`OpenRouter Error (${aiResponse.status}): ${err}`);
-            }
-
-            const data = await aiResponse.json();
-            let rawText = data.choices?.[0]?.message?.content || '{}';
-            rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
-            return JSON.parse(rawText) as T;
-        }
-
-        throw new Error('No hay API Keys de visión disponibles (GEMINI_API_KEY u OPENROUTER_API_KEY faltantes)');
+        throw new Error('No hay API Keys de visión disponibles (OPENROUTER_API_KEY o GEMINI_API_KEY faltantes)');
     }
 
     private static async fallbackGemini<T>(
