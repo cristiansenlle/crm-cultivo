@@ -19,6 +19,7 @@ import {
     evaluateVisionPlanCorrelation,
     VisionPlanCorrelation
 } from '../agronomy/fertilizationPlanEngine';
+import { checkAndAlertOpenRouterSpend } from './OpenRouterCredits';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
@@ -77,6 +78,11 @@ export interface VisionAnalysisResult {
         ec_target?: number;
     }>;
     fertilization_plan_correlation?: VisionPlanCorrelation;
+    vision_model_used?: string;
+    vision_tier?: 'HOURLY_FAST' | 'DEEP_REASONING';
+    deep_audit_reason?: 'MANUAL' | 'DAILY_SUMMARY' | 'CRITICAL_ANOMALY' | null;
+    vision_cost_usd?: number | null;
+    temporal_images_used?: number;
 }
 
 export class VisionAgentEngine {
@@ -88,7 +94,12 @@ export class VisionAgentEngine {
         imageBase64Data: string,
         imageUrl: string,
         batchId?: string,
-        options?: { skipAutoTrack?: boolean; preDetectedBoxes?: DetectedPlantBox[] }
+        options?: {
+            skipAutoTrack?: boolean;
+            preDetectedBoxes?: DetectedPlantBox[];
+            forceDeepAudit?: boolean;
+            deepAuditReason?: 'MANUAL' | 'DAILY_SUMMARY' | 'CRITICAL_ANOMALY';
+        }
     ): Promise<VisionAnalysisResult> {
         if (!adminSupabase) {
             throw new Error('Cliente Supabase no configurado en el servidor');
@@ -469,7 +480,114 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "suggested_actions": []
 }`;
 
-        const parsedResult = await this.callVisionModel<VisionAnalysisResult>(prompt, formattedImageData, 'diagnosis');
+        const buildDeepAddendum = (refImages: Array<{ label: string; dataUrl: string }>, reason: string) => `
+
+MODO AUDITORÍA AGRONÓMICA PROFUNDA (NIVEL 2 — MOTIVO: ${reason}):
+Se adjuntan ${refImages.length > 0 ? `${refImages.length} capturas históricas previas (${refImages.map(r => r.label).join(', ')}) junto con [IMAGEN ACTUAL / PRESENTE]` : 'la imagen actual en máxima prioridad analítica'}.
+Razona paso a paso internamente antes de emitir el JSON:
+1. COMPARACIÓN TEMPORAL REAL: Si hay imágenes previas (24h/72h), contrasta expansión foliar, vigor de brotes laterales, progreso hacia la meta SCROG (${plantGrid.target_flip_coverage_pct}%) y si manchas o posturas empeoraron o mejoraron.
+2. VEGETATIVO AVANZADO / PREFLORA: Recomienda exactamente en qué zonas hacer topping, amarre LST o doblado bajo malla (tucking) y estima en cuántos días conviene pasar a 12/12.
+3. FLORACIÓN Y RIESGO SANITARIO: Diferencia puntas quemadas por exceso de EC vs. estrés térmico/lumínico superior, evalúa carencias tempranas (Ca/Mg, P/K) y detecta zonas densas con riesgo de botrytis/oídio o ventana de lavado/cosecha.`;
+
+        const deepState = this.loadDeepAuditState();
+        const nowMs = Date.now();
+        const isHourlyDailyDue = nowMs - (deepState.last_daily_deep_ms || 0) >= 22 * 3600 * 1000;
+        const isReactiveCooldownReady = nowMs - (deepState.last_reactive_deep_ms || 0) >= 6 * 3600 * 1000;
+
+        let parsedResult: VisionAnalysisResult;
+        let visionModelUsed = 'google/gemini-3.5-flash-lite';
+        let visionTier: 'HOURLY_FAST' | 'DEEP_REASONING' = 'HOURLY_FAST';
+        let deepAuditReason: 'MANUAL' | 'DAILY_SUMMARY' | 'CRITICAL_ANOMALY' | null = null;
+        let totalCostUsd = 0;
+        let hasCost = false;
+        let temporalImagesUsed = 1;
+
+        if (options?.forceDeepAudit) {
+            const refImgs = this.findHistoricalReferenceImages(path.basename(imageUrl || ''));
+            deepAuditReason = options.deepAuditReason || 'MANUAL';
+            const deepRes = await this.callVisionModelWithMeta<VisionAnalysisResult>(
+                prompt + buildDeepAddendum(refImgs, deepAuditReason),
+                formattedImageData,
+                'diagnosis_deep',
+                refImgs
+            );
+            parsedResult = deepRes.data;
+            visionModelUsed = deepRes.modelUsed;
+            visionTier = 'DEEP_REASONING';
+            temporalImagesUsed = 1 + refImgs.length;
+            if (typeof deepRes.costUsd === 'number') {
+                totalCostUsd += deepRes.costUsd;
+                hasCost = true;
+            }
+            this.saveDeepAuditState({
+                ...deepState,
+                ...(deepAuditReason === 'DAILY_SUMMARY' ? { last_daily_deep_ms: nowMs } : {})
+            });
+        } else {
+            const hourlyRes = await this.callVisionModelWithMeta<VisionAnalysisResult>(
+                prompt,
+                formattedImageData,
+                'diagnosis_hourly'
+            );
+            parsedResult = hourlyRes.data;
+            visionModelUsed = hourlyRes.modelUsed;
+            if (typeof hourlyRes.costUsd === 'number') {
+                totalCostUsd += hourlyRes.costUsd;
+                hasCost = true;
+            }
+
+            const hourlyIsCrop = parsedResult.crop_detected ?? (
+                parsedResult.health_score !== null &&
+                (parsedResult.health_score ?? 0) > 0 &&
+                (parsedResult.canopy_coverage_pct ?? 0) > 0
+            );
+            const hasCriticalAnomaly = Boolean(
+                hourlyIsCrop && (
+                    (parsedResult.health_score !== null && parsedResult.health_score < 72) ||
+                    parsedResult.leaf_posture === 'DROOPING' ||
+                    parsedResult.leaf_posture === 'CLAWING' ||
+                    (parsedResult.light_stress && parsedResult.light_stress !== 'OPTIMAL' && parsedResult.light_stress !== 'NONE') ||
+                    (Array.isArray(parsedResult.pests_detected) && parsedResult.pests_detected.length > 0)
+                )
+            );
+
+            let escalateReason: 'CRITICAL_ANOMALY' | 'DAILY_SUMMARY' | null = null;
+            if (hasCriticalAnomaly && isReactiveCooldownReady) {
+                escalateReason = 'CRITICAL_ANOMALY';
+            } else if (hourlyIsCrop && isHourlyDailyDue) {
+                escalateReason = 'DAILY_SUMMARY';
+            }
+
+            if (escalateReason) {
+                try {
+                    const refImgs = this.findHistoricalReferenceImages(path.basename(imageUrl || ''));
+                    const deepRes = await this.callVisionModelWithMeta<VisionAnalysisResult>(
+                        prompt + buildDeepAddendum(refImgs, escalateReason),
+                        formattedImageData,
+                        'diagnosis_deep',
+                        refImgs
+                    );
+                    parsedResult = deepRes.data;
+                    visionModelUsed = deepRes.modelUsed;
+                    visionTier = 'DEEP_REASONING';
+                    deepAuditReason = escalateReason;
+                    temporalImagesUsed = 1 + refImgs.length;
+                    if (typeof deepRes.costUsd === 'number') {
+                        totalCostUsd += deepRes.costUsd;
+                        hasCost = true;
+                    }
+                    this.saveDeepAuditState({
+                        last_daily_deep_ms: escalateReason === 'DAILY_SUMMARY' ? nowMs : (deepState.last_daily_deep_ms || 0),
+                        last_reactive_deep_ms: escalateReason === 'CRITICAL_ANOMALY' ? nowMs : (deepState.last_reactive_deep_ms || 0)
+                    });
+                    console.log(`[VisionAgentEngine] 🧠 Escalado automático a Nivel 2 (${escalateReason}) con ${visionModelUsed} (${temporalImagesUsed} imgs)`);
+                } catch (deepErr: any) {
+                    console.warn('[VisionAgentEngine] Escalado Nivel 2 omitido, conservando análisis horario:', deepErr?.message || deepErr);
+                }
+            }
+        }
+
+        const visionCostUsd = hasCost ? Number(totalCostUsd.toFixed(5)) : null;
 
         // 6. Normalizar y validar estrictamente según crop_detected
         const isCrop = parsedResult.crop_detected ?? (
@@ -565,7 +683,12 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
                     pests_detected: parsedResult.pests_detected || [],
                     tracking_summary: trackingSummary,
                     spatial_microclimate: spatialMicroclimate,
-                    fertilization_plan_correlation: planCorrelation
+                    fertilization_plan_correlation: planCorrelation,
+                    vision_model_used: visionModelUsed,
+                    vision_tier: visionTier,
+                    deep_audit_reason: deepAuditReason,
+                    vision_cost_usd: visionCostUsd,
+                    temporal_images_used: temporalImagesUsed
                 }
             }).select();
 
@@ -595,12 +718,18 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
             per_plant_analysis: finalPerPlant,
             tracking_summary: trackingSummary,
             spatial_microclimate: spatialMicroclimate,
-            fertilization_plan_correlation: planCorrelation
+            fertilization_plan_correlation: planCorrelation,
+            vision_model_used: visionModelUsed,
+            vision_tier: visionTier,
+            deep_audit_reason: deepAuditReason,
+            vision_cost_usd: visionCostUsd,
+            temporal_images_used: temporalImagesUsed
         };
 
         if (!options?.skipAutoTrack) {
             await this.evaluateAndSendVisionWhatsAppAlerts(analysisResultObj);
         }
+        await checkAndAlertOpenRouterSpend(true).catch(() => {});
 
         return analysisResultObj;
     }
@@ -636,6 +765,106 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
     /**
      * Re-analiza la captura cenital más reciente en disco utilizando el mapa espacial actual (plant_grid.json).
      */
+    private static getCapturesDirectory(): string {
+        return fs.existsSync('/var/www/captures/crop_vision')
+            ? '/var/www/captures/crop_vision'
+            : path.join(process.cwd(), 'public', 'captures');
+    }
+
+    private static loadDeepAuditState(): { last_daily_deep_ms: number; last_reactive_deep_ms: number } {
+        try {
+            const statePath = path.join(this.getCapturesDirectory(), 'vision_deep_audit_state.json');
+            if (fs.existsSync(statePath)) {
+                return JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            }
+        } catch {}
+        return { last_daily_deep_ms: 0, last_reactive_deep_ms: 0 };
+    }
+
+    private static saveDeepAuditState(state: { last_daily_deep_ms: number; last_reactive_deep_ms: number }): void {
+        try {
+            const dir = this.getCapturesDirectory();
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(
+                path.join(dir, 'vision_deep_audit_state.json'),
+                JSON.stringify(state, null, 2),
+                'utf8'
+            );
+        } catch {}
+    }
+
+    private static findHistoricalReferenceImages(excludeFilename?: string): Array<{ label: string; dataUrl: string }> {
+        try {
+            const capturesDir = this.getCapturesDirectory();
+            if (!fs.existsSync(capturesDir)) return [];
+
+            const now = Date.now();
+            const entries = fs.readdirSync(capturesDir)
+                .filter(f => f.startsWith('cenital_') && /.(jpg|jpeg|png)$/i.test(f) && f !== excludeFilename)
+                .map(f => {
+                    const fullPath = path.join(capturesDir, f);
+                    const stat = fs.statSync(fullPath);
+                    return {
+                        name: f,
+                        fullPath,
+                        mtimeMs: stat.mtimeMs,
+                        size: stat.size
+                    };
+                })
+                // Descartar fotos oscuras/nocturnas (< 45 KB) para comparar solo dosel iluminado
+                .filter(item => item.size >= 45000);
+
+            const pickClosest = (minAgeH: number, maxAgeH: number, targetAgeH: number) => {
+                const candidates = entries
+                    .map(e => ({ ...e, ageH: (now - e.mtimeMs) / 3600000 }))
+                    .filter(e => e.ageH >= minAgeH && e.ageH <= maxAgeH)
+                    .sort((a, b) => Math.abs(a.ageH - targetAgeH) - Math.abs(b.ageH - targetAgeH));
+                return candidates[0] || null;
+            };
+
+            const ref72 = pickClosest(52, 96, 72);
+            const ref24 = pickClosest(16, 36, 24);
+            const selected: Array<{ label: string; dataUrl: string }> = [];
+
+            for (const [labelPrefix, item] of [
+                ['[REFERENCIA HACE ~72H]', ref72] as const,
+                ['[REFERENCIA HACE ~24H]', ref24] as const
+            ]) {
+                if (!item) continue;
+                const buf = fs.readFileSync(item.fullPath);
+                selected.push({
+                    label: `${labelPrefix} (${item.name})`,
+                    dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`
+                });
+            }
+            return selected;
+        } catch (err) {
+            console.warn('[VisionAgentEngine] No se pudieron leer capturas históricas para comparación:', err);
+            return [];
+        }
+    }
+
+    /**
+     * Ejecuta una Auditoría Agronómica Profunda (Nivel 2 con razonamiento y comparación 24h/72h)
+     * sobre la última captura disponible en disco.
+     */
+    static async runDeepAuditOnLatestCapture(): Promise<VisionAnalysisResult | null> {
+        try {
+            const latest = this.getLatestCaptureOnDisk();
+            if (!latest) return null;
+
+            console.log(`[VisionAgentEngine] 🧠 Ejecutando Auditoría Profunda manual sobre ${latest.name}...`);
+            return await this.analyzeCenitalCapture(latest.base64Data, latest.publicUrl, undefined, {
+                skipAutoTrack: true,
+                forceDeepAudit: true,
+                deepAuditReason: 'MANUAL'
+            });
+        } catch (err: any) {
+            console.error('[VisionAgentEngine] Error en runDeepAuditOnLatestCapture:', err.message);
+            return null;
+        }
+    }
+
     static async reanalyzeLatestCaptureWithCurrentGrid(): Promise<VisionAnalysisResult | null> {
         try {
             const latest = this.getLatestCaptureOnDisk();
@@ -865,24 +1094,54 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
     private static async callVisionModel<T>(
         prompt: string,
         formattedImageData: string,
-        profile: 'spatial' | 'diagnosis' = 'diagnosis'
+        profile: 'spatial' | 'diagnosis_hourly' | 'diagnosis_deep' = 'diagnosis_hourly',
+        extraImages: Array<{ label: string; dataUrl: string }> = []
     ): Promise<T> {
+        const res = await this.callVisionModelWithMeta<T>(prompt, formattedImageData, profile, extraImages);
+        return res.data;
+    }
+
+    private static async callVisionModelWithMeta<T>(
+        prompt: string,
+        formattedImageData: string,
+        profile: 'spatial' | 'diagnosis_hourly' | 'diagnosis_deep' = 'diagnosis_hourly',
+        extraImages: Array<{ label: string; dataUrl: string }> = []
+    ): Promise<{ data: T; modelUsed: string; costUsd: number | null }> {
         const openRouterKey = process.env.OPENROUTER_API_KEY || '';
         const geminiKey = process.env.GEMINI_API_KEY || '';
 
         if (openRouterKey) {
-            const openRouterCandidates: Array<{ model: string; reasoning: { effort: 'none' | 'minimal' | 'low' } }> =
+            const openRouterCandidates: Array<{
+                model: string;
+                reasoning: { effort: 'none' | 'minimal' | 'low' | 'medium' };
+            }> =
                 profile === 'spatial'
                     ? [
                           { model: 'google/gemini-3.5-flash-lite', reasoning: { effort: 'minimal' } },
                           { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'minimal' } },
                           { model: 'qwen/qwen3.7-plus', reasoning: { effort: 'none' } }
                       ]
+                    : profile === 'diagnosis_deep'
+                    ? [
+                          { model: 'google/gemini-3.8-flash', reasoning: { effort: 'medium' } },
+                          { model: 'google/gemini-3.1-pro-preview', reasoning: { effort: 'low' } },
+                          { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'low' } }
+                      ]
                     : [
-                          { model: 'google/gemini-3.8-flash', reasoning: { effort: 'low' } },
-                          { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'low' } },
-                          { model: 'qwen/qwen3.7-plus', reasoning: { effort: 'none' } }
+                          { model: 'google/gemini-3.5-flash-lite', reasoning: { effort: 'minimal' } },
+                          { model: 'qwen/qwen3.7-plus', reasoning: { effort: 'none' } },
+                          { model: 'google/gemini-3-flash-preview', reasoning: { effort: 'minimal' } }
                       ];
+
+            const contentParts: any[] = [{ type: 'text', text: prompt }];
+            for (const ref of extraImages) {
+                contentParts.push({ type: 'text', text: ref.label });
+                contentParts.push({ type: 'image_url', image_url: { url: ref.dataUrl } });
+            }
+            if (extraImages.length > 0) {
+                contentParts.push({ type: 'text', text: '[IMAGEN ACTUAL / PRESENTE]' });
+            }
+            contentParts.push({ type: 'image_url', image_url: { url: formattedImageData } });
 
             let lastOpenRouterErr: any = null;
             for (const candidate of openRouterCandidates) {
@@ -892,22 +1151,14 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
                         headers: {
                             'Authorization': `Bearer ${openRouterKey}`,
                             'HTTP-Referer': 'https://cannabiscrm.com',
-                            'X-Title': 'CRM Cannabis Vision Agent v3',
+                            'X-Title': 'CRM Cannabis Vision Agent v4',
                             'Content-Type': 'application/json'
                         },
                         body: JSON.stringify({
                             model: candidate.model,
                             temperature: 0.1,
                             reasoning: candidate.reasoning,
-                            messages: [
-                                {
-                                    role: 'user',
-                                    content: [
-                                        { type: 'text', text: prompt },
-                                        { type: 'image_url', image_url: { url: formattedImageData } }
-                                    ]
-                                }
-                            ],
+                            messages: [{ role: 'user', content: contentParts }],
                             response_format: { type: 'json_object' }
                         })
                     });
@@ -917,13 +1168,14 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
                         throw new Error(`OpenRouter Error [${candidate.model}] (${aiResponse.status}): ${err}`);
                     }
 
-                    const data = await aiResponse.json();
-                    let rawText = data.choices?.[0]?.message?.content || '{}';
+                    const json = await aiResponse.json();
+                    let rawText = json.choices?.[0]?.message?.content || '{}';
                     rawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
                     const parsed = JSON.parse(rawText) as T;
-                    const cost = data.usage?.cost !== undefined ? `${Number(data.usage.cost).toFixed(5)}` : 'n/a';
-                    console.log(`[VisionAgentEngine] ✅ OpenRouter (${profile}) respondió con ${candidate.model} (cost=${cost})`);
-                    return parsed;
+                    const costUsd = json.usage?.cost !== undefined ? Number(json.usage.cost) : null;
+                    const costLabel = costUsd !== null ? `${costUsd.toFixed(5)}` : 'n/a';
+                    console.log(`[VisionAgentEngine] ✅ OpenRouter (${profile}) respondió con ${candidate.model} (cost=${costLabel})`);
+                    return { data: parsed, modelUsed: candidate.model, costUsd };
                 } catch (err: any) {
                     lastOpenRouterErr = err;
                     console.warn(
@@ -943,7 +1195,8 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
             let lastGeminiErr: any = null;
             for (const modelName of directModels) {
                 try {
-                    return await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey, modelName);
+                    const data = await this.fallbackGemini<T>(prompt, formattedImageData, geminiKey, modelName, extraImages);
+                    return { data, modelUsed: `direct:${modelName}`, costUsd: 0 };
                 } catch (geminiErr: any) {
                     lastGeminiErr = geminiErr;
                     console.warn(
@@ -962,32 +1215,35 @@ Estimate "estimated_canopy_share_pct" realistically (integer 3..65) per unit bas
         prompt: string,
         base64Url: string,
         apiKey: string,
-        modelName = 'gemini-2.5-flash'
+        modelName = 'gemini-2.5-flash',
+        extraImages: Array<{ label: string; dataUrl: string }> = []
     ): Promise<T> {
         if (!apiKey) throw new Error('GEMINI_API_KEY no disponible');
 
-        const parts = base64Url.split(';base64,');
-        const mimeType = parts[0].replace('data:', '') || 'image/jpeg';
-        const base64Content = parts[1] || '';
+        const splitDataUrl = (url: string) => {
+            const parts = url.split(';base64,');
+            return {
+                mime_type: parts[0].replace('data:', '') || 'image/jpeg',
+                data: parts[1] || ''
+            };
+        };
+
+        const geminiParts: any[] = [{ text: prompt }];
+        for (const ref of extraImages) {
+            geminiParts.push({ text: ref.label });
+            geminiParts.push({ inline_data: splitDataUrl(ref.dataUrl) });
+        }
+        if (extraImages.length > 0) {
+            geminiParts.push({ text: '[IMAGEN ACTUAL / PRESENTE]' });
+        }
+        geminiParts.push({ inline_data: splitDataUrl(base64Url) });
 
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
         const res = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                contents: [
-                    {
-                        parts: [
-                            { text: prompt },
-                            {
-                                inline_data: {
-                                    mime_type: mimeType,
-                                    data: base64Content
-                                }
-                            }
-                        ]
-                    }
-                ],
+                contents: [{ parts: geminiParts }],
                 generationConfig: {
                     temperature: 0.1,
                     response_mime_type: 'application/json'

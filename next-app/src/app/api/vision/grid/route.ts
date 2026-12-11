@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { getShellyCameraLinkStatus, KNOWN_SHELLY_RELAYS } from '@/lib/vision/ShellyLightCheck';
 import { VisionAgentEngine } from '@/lib/vision/VisionAgentEngine';
+import { getOpenRouterCreditStatus } from '@/lib/vision/OpenRouterCredits';
 import {
     loadPlantGrid,
     savePlantGrid,
@@ -315,6 +316,19 @@ export async function POST(req: NextRequest) {
                         : current.auto_add_remove_zones !== false
             });
             return NextResponse.json({ success: true, grid: updated });
+        }
+
+        if (body.action === 'deep_audit') {
+            const analysis = await VisionAgentEngine.runDeepAuditOnLatestCapture();
+            const current = loadPlantGrid();
+            const billing = await getOpenRouterCreditStatus(true).catch(() => null);
+            return NextResponse.json({
+                success: Boolean(analysis),
+                grid: current,
+                latest_per_plant: analysis?.per_plant_analysis || reconcilePerPlantAnalysis(current, []),
+                analysis,
+                openrouter_billing: billing
+            });
         }
 
         if (body.action === 'reanalyze') {

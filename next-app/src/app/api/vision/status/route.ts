@@ -43,6 +43,7 @@ import {
     computeSpatialMicroclimateInsight
 } from '@/lib/vision/PlantGridStore';
 import { getShellyCameraLinkStatus } from '@/lib/vision/ShellyLightCheck';
+import { getOpenRouterCreditStatus } from '@/lib/vision/OpenRouterCredits';
 import {
     loadFertilizationPlans,
     resolveBatchActivePlanWeek,
@@ -109,7 +110,12 @@ export async function GET() {
                 growth_stage_est: isCrop ? (snap.batch?.stage || 'Floración') : 'Sin cultivo',
                 image_url: latestRaw.image_urls?.[0] || null,
                 fertilization_plan_context: snap.fertilization_plan_context || null,
-                fertilization_plan_correlation: snap.fertilization_plan_correlation || null
+                fertilization_plan_correlation: snap.fertilization_plan_correlation || null,
+                vision_model_used: snap.vision_model_used || null,
+                vision_tier: snap.vision_tier || null,
+                deep_audit_reason: snap.deep_audit_reason || null,
+                vision_cost_usd: snap.vision_cost_usd ?? null,
+                temporal_images_used: snap.temporal_images_used ?? 1
             };
         }
 
@@ -243,11 +249,14 @@ export async function GET() {
             };
         });
 
-        const shellyLink = await getShellyCameraLinkStatus(
-            plantGrid,
-            adminSupabase,
-            latestRaw?.created_at || null
-        );
+        const [shellyLink, openrouterBilling] = await Promise.all([
+            getShellyCameraLinkStatus(
+                plantGrid,
+                adminSupabase,
+                latestRaw?.created_at || null
+            ),
+            getOpenRouterCreditStatus().catch(() => null)
+        ]);
 
         const latestDisk = getLatestDiskCapture();
         const diskMatchesAnalysis = Boolean(
@@ -272,6 +281,7 @@ export async function GET() {
             plant_grid: plantGrid,
             spatial_microclimate: spatialMicroclimate,
             shelly_link: shellyLink,
+            openrouter_billing: openrouterBilling,
             latest_image_url: latestImageUrl,
             latest_disk_capture: latestDisk
                 ? {

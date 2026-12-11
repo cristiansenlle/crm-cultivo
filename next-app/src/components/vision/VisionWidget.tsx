@@ -21,7 +21,10 @@ import {
     ChevronLeft,
     ChevronRight,
     X,
-    Maximize2
+    Maximize2,
+    Wallet,
+    AlertTriangle,
+    Brain
 } from 'lucide-react';
 import LiveStreamModal from './LiveStreamModal';
 
@@ -73,6 +76,22 @@ interface VisionStatusData {
         summary_badges: string[];
     } | null;
     fertilization_plan_live?: any;
+    openrouter_billing?: {
+        available: boolean;
+        total_credits_usd: number;
+        total_usage_usd: number;
+        remaining_usd: number;
+        usage_daily_usd: number;
+        usage_weekly_usd: number;
+        usage_monthly_usd: number;
+        low_balance_threshold_usd: number;
+        critical_balance_threshold_usd: number;
+        daily_spend_threshold_usd: number;
+        alert_level: 'OK' | 'WARNING' | 'CRITICAL';
+        alert_messages: string[];
+        estimated_days_remaining: number | null;
+        checked_at: string;
+    } | null;
     timeline: any[];
 }
 
@@ -132,6 +151,7 @@ export default function VisionWidget() {
     const [loading, setLoading] = useState(true);
     const [isLiveStreamOpen, setIsLiveStreamOpen] = useState(false);
     const [isTriggeringCapture, setIsTriggeringCapture] = useState(false);
+    const [isRunningDeepAudit, setIsRunningDeepAudit] = useState(false);
     const [captureFeedback, setCaptureFeedback] = useState('');
     const [isZoomed, setIsZoomed] = useState(false);
     const [savingShellyLink, setSavingShellyLink] = useState(false);
@@ -282,6 +302,34 @@ export default function VisionWidget() {
         } catch (e) {
             setCaptureFeedback('Error de comunicación.');
             setIsTriggeringCapture(false);
+        }
+    };
+
+    const handleRunDeepAudit = async () => {
+        if (isRunningDeepAudit) return;
+        setIsRunningDeepAudit(true);
+        setCaptureFeedback('🧠 Ejecutando Auditoría Profunda (Nivel 2 + evolución 24h/72h)...');
+        try {
+            const res = await fetch('/api/vision/grid', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'deep_audit' })
+            });
+            if (res.ok) {
+                await fetchData();
+                window.dispatchEvent(new CustomEvent('vision-capture-updated'));
+                setCaptureFeedback('🧠 Auditoría Profunda completada y guardada.');
+                setTimeout(() => setCaptureFeedback(''), 5000);
+            } else {
+                const errJson = await res.json().catch(() => ({}));
+                setCaptureFeedback(errJson.error || 'Error ejecutando Auditoría Profunda.');
+                setTimeout(() => setCaptureFeedback(''), 5000);
+            }
+        } catch {
+            setCaptureFeedback('Error de comunicación ejecutando Auditoría Profunda.');
+            setTimeout(() => setCaptureFeedback(''), 5000);
+        } finally {
+            setIsRunningDeepAudit(false);
         }
     };
 
@@ -462,6 +510,16 @@ export default function VisionWidget() {
                     </button>
 
                     <button
+                        onClick={handleRunDeepAudit}
+                        disabled={isRunningDeepAudit || isTriggeringCapture}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600/80 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl border border-purple-400/40 transition-colors cursor-pointer"
+                        title="Ejecutar razonamiento profundo Nivel 2 con comparación histórica 24h/72h"
+                    >
+                        <Brain className={`w-3.5 h-3.5 ${isRunningDeepAudit ? 'animate-pulse' : ''}`} />
+                        <span>{isRunningDeepAudit ? 'Razonando...' : 'Auditoría Profunda'}</span>
+                    </button>
+
+                    <button
                         onClick={handleManualCapture}
                         disabled={isTriggeringCapture}
                         className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 text-xs font-medium rounded-xl border border-zinc-700 transition-colors cursor-pointer"
@@ -531,6 +589,77 @@ export default function VisionWidget() {
                             <span>Auto-capturar al encender Shelly</span>
                         </label>
                     </div>
+                </div>
+            )}
+
+            {/* Barra de Monitorización OpenRouter: Saldo, Consumo y Nivel de Razonamiento */}
+            {(data?.openrouter_billing || latest?.vision_model_used) && (
+                <div
+                    className={`p-3 rounded-xl border flex flex-col gap-2 text-xs ${
+                        data?.openrouter_billing?.alert_level === 'CRITICAL'
+                            ? 'bg-rose-950/50 border-rose-500/60 text-rose-100'
+                            : data?.openrouter_billing?.alert_level === 'WARNING'
+                            ? 'bg-amber-950/40 border-amber-500/50 text-amber-100'
+                            : 'bg-zinc-950/80 border-zinc-800/90 text-zinc-300'
+                    }`}
+                >
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        {data?.openrouter_billing?.available ? (
+                            <div className="flex flex-wrap items-center gap-3">
+                                <span className="flex items-center gap-1.5 font-semibold">
+                                    {data.openrouter_billing.alert_level !== 'OK' ? (
+                                        <AlertTriangle className={`w-4 h-4 ${data.openrouter_billing.alert_level === 'CRITICAL' ? 'text-rose-400 animate-pulse' : 'text-amber-400'}`} />
+                                    ) : (
+                                        <Wallet className="w-4 h-4 text-emerald-400" />
+                                    )}
+                                    <span>Saldo OpenRouter:</span>
+                                    <span className="font-mono font-bold text-white">
+                                        ${data.openrouter_billing.remaining_usd.toFixed(2)} USD
+                                    </span>
+                                </span>
+                                <span className="text-[11px] font-mono text-zinc-400">
+                                    Hoy: <strong className="text-zinc-200">${data.openrouter_billing.usage_daily_usd.toFixed(3)}</strong>
+                                    {' '}• Mes: <strong className="text-zinc-200">${data.openrouter_billing.usage_monthly_usd.toFixed(2)}</strong>
+                                    {data.openrouter_billing.estimated_days_remaining !== null && (
+                                        <> • Autonomía est.: <strong className="text-emerald-300">~{data.openrouter_billing.estimated_days_remaining} días</strong></>
+                                    )}
+                                </span>
+                            </div>
+                        ) : (
+                            <span className="text-[11px] text-zinc-400">Monitor OpenRouter pendiente</span>
+                        )}
+
+                        {latest?.vision_model_used && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                                <span
+                                    className={`px-2 py-0.5 rounded-md border font-semibold ${
+                                        latest.vision_tier === 'DEEP_REASONING'
+                                            ? 'bg-purple-500/20 border-purple-400/40 text-purple-200'
+                                            : 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                                    }`}
+                                >
+                                    {latest.vision_tier === 'DEEP_REASONING'
+                                        ? `🧠 Nivel 2 Profundo${latest.deep_audit_reason ? ` (${latest.deep_audit_reason})` : ''}`
+                                        : '⚡ Nivel 1 Horario'}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-300">
+                                    {latest.vision_model_used}
+                                    {typeof latest.vision_cost_usd === 'number' ? ` • ${latest.vision_cost_usd.toFixed(4)}` : ''}
+                                    {latest.temporal_images_used && latest.temporal_images_used > 1 ? ` • ${latest.temporal_images_used} fotos` : ''}
+                                </span>
+                            </div>
+                        )}
+                    </div>
+
+                    {data?.openrouter_billing?.alert_messages && data.openrouter_billing.alert_messages.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium pt-1 border-t border-white/10">
+                            {data.openrouter_billing.alert_messages.map((msg, i) => (
+                                <span key={i} className="flex items-center gap-1">
+                                    ⚠️ {msg}
+                                </span>
+                            ))}
+                        </div>
+                    )}
                 </div>
             )}
 
